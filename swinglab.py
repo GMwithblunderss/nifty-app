@@ -45,6 +45,7 @@ CFG = dict(
     liquid_rate=0.06,        # idle cash earns this a year (a liquid fund), as in the backtest
     fresh_s=5.0,             # a quote older than this is not used for fills (was 15 s: too kind on fast days)
     swing_from="09:16", swing_until="09:45",   # swing entries/exits happen at the open (first minute skipped for sane quotes)
+    acd_one_per_day=False,   # False: A, C and D each trade when they fire (up to 3 a day). True: only the first signal of the day, like the original research
     acd_late_s=180,          # an A/C/D entry more than 3 minutes late is skipped
     eod_at="15:31", preview_at="15:36")
 
@@ -629,7 +630,8 @@ def _acd_step(nw):
     if not bars: A["status"] = "no 1-minute bars yet"; return
     kd = len(bars) - 1                                # last completed bar
     o0 = bars[0][0]; gap = (o0 / A["prev_close"] - 1) * 100; A["gap"] = round(gap, 2); A["open"] = o0
-    if A["fired"] is None and not A["done"]:
+    one = CFG["acd_one_per_day"]
+    if (A["fired"] is None and not A["done"]) if one else True:
         cands = []
         if kd >= 29 and A["A"] is None:
             mv = (bars[29][3] / o0 - 1) * 100; s = 1 if mv > 0.3 else -1 if mv < -0.3 else 0
@@ -649,19 +651,22 @@ def _acd_step(nw):
             A["D"] = dict(r30=round(r30 * 100, 3), avg=round(avg * 100, 3) if avg else None, side=(-1 if bars[44][3] > tp else 1) if ok else 0)
             if A["D"]["side"]: cands.append(("D", 44, A["D"]["side"]))
         if cands:
-            name, k, s = sorted(cands, key=lambda c: (c[1], "ACD".index(c[0])))[0]
-            start = datetime.combine(date.today(), datetime.min.time()).replace(tzinfo=IST) + timedelta(minutes=9 * 60 + 15 + k + 1)
-            late = (nw - start).total_seconds()
-            A["fired"] = dict(rule=name, k=k, side=s, at=f"{start:%H:%M}")
-            if name == "D": A["ac_pending"] = True          # the A+C-only accounts skip D and can still take a later C breakout
-            if late > CFG["acd_late_s"]: A["status"] = f"{name} fired at {start:%H:%M} but the app saw it {late:.0f}s late: skipped"; A["done"] = True
-            else:
-                atr = _atr5(bars, k + 1)
-                JOBS.put(("acd_open", dict(rule=name, k=k, side=s, atr=atr)))
-                A["status"] = f"{RULE_NAME[name]} fired - {'buying a call' if s > 0 else 'buying a put'}"
-        elif kd >= 60 and not (A["prev_nr7"] and A["C"] is None and kd < 370):
+            for name, k, s in (sorted(cands, key=lambda c: (c[1], "ACD".index(c[0])))[:1] if one else sorted(cands, key=lambda c: (c[1], "ACD".index(c[0])))):
+                start = datetime.combine(date.today(), datetime.min.time()).replace(tzinfo=IST) + timedelta(minutes=9 * 60 + 15 + k + 1)
+                late = (nw - start).total_seconds()
+                if A["fired"] is None: A["fired"] = dict(rule=name, k=k, side=s, at=f"{start:%H:%M}")
+                A.setdefault("fired_all", []).append(dict(rule=name, k=k, side=s, at=f"{start:%H:%M}"))
+                if one and name == "D": A["ac_pending"] = True          # the A+C-only accounts skip D and can still take a later C breakout
+                if late > CFG["acd_late_s"]:
+                    A["status"] = f"{name} fired at {start:%H:%M} but the app saw it {late:.0f}s late: skipped"
+                    if one: A["done"] = True
+                else:
+                    atr = _atr5(bars, k + 1)
+                    JOBS.put(("acd_open", dict(rule=name, k=k, side=s, atr=atr)))
+                    A["status"] = f"{RULE_NAME[name]} fired - {'buying a call' if s > 0 else 'buying a put'}"
+        elif kd >= 60 and A["fired"] is None and not (A["prev_nr7"] and A["C"] is None and kd < 370):
             A["status"] = "no A/C/D signal today"
-        else: A["status"] = "watching"
+        elif A["fired"] is None: A["status"] = "watching"
     _ac_only_step(A, bars, kd, nw)
 
 def _ac_only_step(A, bars, kd, nw):
@@ -696,7 +701,7 @@ def _acd_open(rule, k, side, atr, ac_only=False):
     with LOCK:
         if S.get("acd"):
             if ac_only: S["acd"]["ac_pending"] = False
-            else: S["acd"]["done"] = True
+            elif CFG["acd_one_per_day"]: S["acd"]["done"] = True
 
 
 # ----------------------------------------------------------------------------- the loops
@@ -917,7 +922,7 @@ def snapshot():
         try: fq = _fill_quality()
         except Exception as e: fq = None; _err("fill quality", e)
         return dict(ready=True, enabled=S["enabled"], created=S["created"], cfg=CFG, accts=views, q_per_lot=Q_PER_LOT, fillq=fq,
-                    plan=S.get("plan"), preview=S.get("preview"), acd=dict((k, acd.get(k)) for k in ("day", "status", "gap", "prev_nr7", "A", "C", "D", "fired", "done", "prev_close", "src", "fired_ac")) if acd else None,
+                    plan=S.get("plan"), preview=S.get("preview"), acd=dict((k, acd.get(k)) for k in ("day", "status", "gap", "prev_nr7", "A", "C", "D", "fired", "done", "prev_close", "src", "fired_ac", "fired_all")) if acd else None,
                     d1m_days=len(S["d1m"]), data=dict(daily_day=DATA["daily_day"], daily_last=DATA["daily"][-1][0] if DATA["daily"] else None, holidays_ok=DATA["hol_ok"]),
                     events=list(reversed(EVENTS[-60:])), err=S.get("last_err"), now=_ts(), lot=g("LOT"))
 

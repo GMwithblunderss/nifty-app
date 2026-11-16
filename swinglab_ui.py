@@ -93,7 +93,7 @@ function swAcdBox(d){
   +'<tr><td>A · gap + opening drive (09:45)</td><td>'+st(A.A,A.A?'move '+swPct(A.A.move,2)+' (needs ±0.30% with the gap)':'')+'</td></tr>'
   +'<tr><td>C · breakout after an NR7 day</td><td>'+(A.prev_nr7?st(A.C,A.C?'5-min close beyond '+Math.round(A.C.lo)+'–'+Math.round(A.C.hi):'yesterday was NR7: watching the 09:15–09:30 range'):'<span class="tag">off</span> yesterday was not an NR7 day')+'</td></tr>'
   +'<tr><td>D · wild-open fade (10:00)</td><td>'+st(A.D,A.D?'first-30-min range '+(A.D.r30==null?'–':A.D.r30.toFixed(2))+'% vs usual '+(A.D.avg==null?'–':A.D.avg.toFixed(2))+'% (needs 1.5×)':'')+'</td></tr></table>';
- if(A.fired)h+='<div class="swnote" style="margin-top:6px">First signal: <b>'+swEsc(A.fired.rule)+'</b> at '+swEsc(A.fired.at)+' → '+(A.fired.side>0?'call':'put')+'. One A/C/D trade a day.</div>';
+ if(A.fired)h+='<div class="swnote" style="margin-top:6px">Signals today: '+(A.fired_all||[A.fired]).map(function(f){return '<b>'+swEsc(f.rule)+'</b> at '+swEsc(f.at)+' → '+(f.side>0?'call':'put')}).join(', ')+'. Each signal is its own trade.</div>';
  return h+'</div>';}
 
 function swOverview(d){
