@@ -3,9 +3,13 @@ Cloud persistence for the Nifty dashboard (Render's free plan has no permanent d
 
 Active only when DATA_REPO (owner/name) and GH_TOKEN are set; on your own PC it does nothing.
   1. At start-up it copies saved files back from a private GitHub data repo, so a restart loses nothing.
-  2. Every 10 minutes it copies new/changed files into that repo and pushes them.
-  3. On shutdown (SIGTERM) and just before the daily 08:30 IST restart it pushes one last time.
-NOT synced: spread_data/ticks (tens of MB a day) and the daily instruments download.
+  2. Every PUSH_EVERY_SEC (default 1 hour) it pushes the SMALL changed files (state, settings, trades...).
+     BIG growing files (> BIG_FILE_BYTES, e.g. signal_research/*.csv, lab_marks.csv, shadow_trades.csv) are pushed only every
+     BIG_PUSH_EVERY_SEC (default 3 hours) and on shutdown / daily restart, because each push re-sends the whole file.
+  3. On shutdown (SIGTERM) and just before the daily 08:30 IST restart it pushes one last time (everything).
+  4. Raw ticks (ticks_*.csv) and the other append-only tick files (oi_*.csv, signals_*.csv in spread_data/ticks) go to the
+     ticks repo / Hugging Face as small gzipped pieces: only NEW bytes are sent, so every tick is kept and nothing is re-sent.
+NOT synced: the daily instruments download.
 """
 import os, sys, time, shutil, subprocess, threading, signal, gzip
 from datetime import datetime, timedelta, timezone
@@ -19,7 +23,10 @@ REPO = os.environ.get("DATA_REPO", "").strip()
 TOKEN = os.environ.get("GH_TOKEN", "").strip()
 URL = os.environ.get("DATA_REPO_URL", "").strip() or (f"https://x-access-token:{TOKEN}@github.com/{REPO}.git" if REPO and TOKEN else "")
 CLONE = os.environ.get("DATA_CLONE_DIR", "/tmp/nifty_data_repo")
-PUSH_EVERY = int(os.environ.get("PUSH_EVERY_SEC", "600"))   # each push re-sends the whole grown CSVs, so more often = bigger repo and more git work
+PUSH_EVERY = int(os.environ.get("PUSH_EVERY_SEC", "3600"))   # how often small files + tick pieces are pushed
+BIG_FILE_BYTES = int(os.environ.get("BIG_FILE_BYTES", str(1024 * 1024)))          # a file bigger than this counts as "big"
+BIG_PUSH_EVERY = int(os.environ.get("BIG_PUSH_EVERY_SEC", "10800"))               # big files are re-sent whole, so only this often (+ on exit)
+INCR_PREFIXES = ("ticks_", "oi_", "signals_")        # append-only files inside spread_data/ticks that are sent as new-bytes-only pieces
 RESTART_AT = os.environ.get("DAILY_RESTART_IST", "08:30")
 MAX_FILE = 95 * 1024 * 1024            # GitHub rejects files over 100 MB
 ENABLED = bool(URL)
@@ -42,6 +49,7 @@ _LOCK = threading.Lock()
 _TLOCK = threading.Lock()
 _TOFF = {}      # tick file name -> bytes already saved
 _TSTAMP = [0]   # last piece stamp used; always increases, so two pieces can never share a file name
+_LAST_BIG = [time.time()]   # when the big files were last pushed in full
 _ENV = dict(os.environ, GIT_TERMINAL_PROMPT="0")
 # MEMORY: git runs as a separate process that the app's memory guard does not see. Pushing the big, growing signal CSVs
 # (tens of MB, re-sent on every change) made git delta-compress whole files: ~260 MB on top of the app -> Render's 512 MB kill.
@@ -75,11 +83,17 @@ def _git(*args, timeout=180):
     return r.returncode, _clean((r.stdout or "") + (r.stderr or ""))
 
 
+def _is_incr(name):
+    """Append-only tick-style csv files: sent as new-bytes-only pieces by push_ticks(), never as whole files."""
+    return name.startswith(INCR_PREFIXES) and name.endswith(".csv")
+
+
 def _skip(rel):
     parts = rel.replace("\\", "/").split("/")
     name = parts[-1]
     return ("__pycache__" in parts[:-1] or name.startswith("instruments_")
-            or (name.startswith("ticks_") and name.endswith(".csv"))        # big raw ticks go through push_ticks() instead
+            or (parts[0] == "ticks" and _is_incr(name))                     # big raw ticks go through push_ticks() instead
+            or (name.startswith("ticks_") and name.endswith(".csv"))
             or ".tmp" in name or name.endswith((".lock", ".py", ".pyc")))
 
 
@@ -131,6 +145,8 @@ def push_now(reason="auto"):
         try:
             if not _ensure_clone():
                 return False
+            # big growing files are re-sent whole on every change, so the periodic push leaves them out unless it is time
+            full = reason != "auto" or time.time() - _LAST_BIG[0] >= BIG_PUSH_EVERY
             for sub, src in MAP:
                 if not os.path.isdir(src):
                     continue
@@ -145,6 +161,8 @@ def push_now(reason="auto"):
                             st = os.stat(p)
                         except OSError:
                             continue
+                        if st.st_size > BIG_FILE_BYTES and not full:
+                            continue
                         if st.st_size > MAX_FILE:
                             if rel not in STATUS["skipped_big"]:
                                 STATUS["skipped_big"].append(rel)
@@ -157,6 +175,8 @@ def push_now(reason="auto"):
                                 continue
                         os.makedirs(os.path.dirname(t), exist_ok=True)
                         shutil.copy2(p, t)
+            if full:
+                _LAST_BIG[0] = time.time()
             _git("add", "-A")
             rc, out = _git("status", "--porcelain")
             if not out.strip():
@@ -215,7 +235,7 @@ def push_ticks(reason="auto"):
             stamp, pending, newfiles = max(int(time.time() * 1000), _TSTAMP[0] + 1), {}, []
             _TSTAMP[0] = stamp
             for name in sorted(os.listdir(TICKS_DIR)):
-                if not (name.startswith("ticks_") and name.endswith(".csv")):
+                if not _is_incr(name):
                     continue
                 path = os.path.join(TICKS_DIR, name)
                 size, off = os.path.getsize(path), _TOFF.get(name, 0)
@@ -229,10 +249,10 @@ def push_ticks(reason="auto"):
                 cut = data.rfind(b"\n")
                 if cut < 0:
                     continue                  # only half a line so far: wait
-                day = name[len("ticks_"):-len(".csv")]
+                base = name[:-len(".csv")]; day = base.split("_", 1)[1]      # ticks_<day> keeps the same names as before; oi_/signals_ get their own prefix
                 out = os.path.join(TCLONE, "ticks", day)
                 os.makedirs(out, exist_ok=True)
-                fname = f"ticks_{day}_{stamp}.csv.gz"
+                fname = f"{base}_{stamp}.csv.gz"
                 with gzip.open(os.path.join(out, fname), "wb", compresslevel=9) as g:
                     g.write(data[:cut + 1])
                 newfiles.append(f"ticks/{day}/{fname}")
@@ -270,7 +290,7 @@ def _push_ticks_hf(reason="auto"):
             stamp, pending, ops, n = max(int(time.time() * 1000), _TSTAMP[0] + 1), {}, [], 0
             _TSTAMP[0] = stamp
             for name in sorted(os.listdir(TICKS_DIR)):
-                if not (name.startswith("ticks_") and name.endswith(".csv")):
+                if not _is_incr(name):
                     continue
                 path = os.path.join(TICKS_DIR, name)
                 size, off = os.path.getsize(path), _TOFF.get(name, 0)
@@ -284,8 +304,8 @@ def _push_ticks_hf(reason="auto"):
                 cut = data.rfind(b"\n")
                 if cut < 0:
                     continue
-                day = name[len("ticks_"):-len(".csv")]
-                ops.append(CommitOperationAdd(path_in_repo=f"ticks/{day}/ticks_{day}_{stamp}.csv.gz",
+                base = name[:-len(".csv")]; day = base.split("_", 1)[1]
+                ops.append(CommitOperationAdd(path_in_repo=f"ticks/{day}/{base}_{stamp}.csv.gz",
                                               path_or_fileobj=gzip.compress(data[:cut + 1], compresslevel=9)))
                 pending[name] = off + cut + 1
             if not ops:
