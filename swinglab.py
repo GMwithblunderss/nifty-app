@@ -69,6 +69,9 @@ ACCT_SIZE = {"target8": dict(swing_frac=0.15, swing_max=0.225, acd_frac=0.15, ac
              "combo": dict(swing_frac=0.20, swing_max=0.30, acd_per_lot=100000.0)}
 Q_PER_LOT = 100000.0      # Q put spread: 1 lot per Rs 1 lakh of account, the full possible loss set aside
 ANAME = {a: n for a, n, _ in ACCTS}
+STRICT = "core_strict"
+STRICT_HISTORY = 252
+STRICT_OPEN_LIMIT = 16
 BACKTEST = {   # reference results from the research (Rs 1 lakh, compounded) - shown beside the live numbers
     "acd": dict(month=3.6, period="Oct 2024 - Oct 2026, real option prices", dd=-20, note="about 7 trades a month; 43% winners; +9.1 pts a trade after costs"),
     "c": dict(month=2.3, period="Feb 2010 - Oct 2026, real NSE prices", dd=-53, note="about 24 trades a year; 55% winners; losing years 2011, 2018, 2021 and 2025"),
@@ -208,6 +211,9 @@ def init(globals_dict):
                     S["mix_ref"] = dict(day=str(date.today()), t8=round(_equity("target8") if "target8" in S["accts"] else CFG["start_cash"], 2))
                 for a, _, _ in ACCTS: S["accts"].setdefault(a, _new_acct())
                 S.setdefault("d1m", {}); S.setdefault("mexp_seen", [])
+                for it in S["intents"].values():
+                    if it.get("strict") and it["status"] in ("QUEUED", "CLOSING"):
+                        it.update(status="OPEN", pending_exit=it.get("pending_exit") or "resume interrupted exit")
         except Exception as e: _err("load state", e)
         try: EVENTS[:] = []
         except Exception: pass
@@ -220,7 +226,7 @@ def feed_keys():
     """Option legs the lab needs live quotes for (the app subscribes to these)."""
     try:
         if not READY or not S: return []
-        return [l["key"] for it in S["intents"].values() if it["status"] == "OPEN" for l in it["legs"]]
+        return [l["key"] for it in S["intents"].values() if it["status"] == "OPEN" and not it.get("strict") for l in it["legs"]]
     except Exception: return []
 
 
@@ -424,6 +430,22 @@ def _buy_px(q):
 def _sell_px(q):
     b = _f(q.get("bid")); return b if b and b > 0 else max((_f(q.get("ltp")) or 0) - 0.5, 0.05)
 
+def _strict_prices(legs, quotes, entry, qty):
+    """Validate the complete spread at displayed touch prices."""
+    prices = []
+    for leg, quote in zip(legs, quotes):
+        age = time.time() - (quote.get("book_t") or 0)
+        bid, ask = _f(quote.get("bid")), _f(quote.get("ask"))
+        buying = (leg["side"] > 0) == entry
+        available = _f(quote.get("askq" if buying else "bidq"))
+        if not 0 <= age <= CFG["fresh_s"] or not bid or not ask or not 0 < bid <= ask:
+            return None, "missing, stale or crossed book"
+        if available is None or available < qty:
+            return None, "insufficient displayed size"
+        prices.append(ask if buying else bid)
+    return prices, ""
+
+
 def _fees(orders):
     try: return float(g("charges")(orders))
     except Exception:
@@ -451,7 +473,7 @@ def _live_legs(it):
 def _equity(a):
     """Book equity: free cash + money tied up in open positions at cost."""
     A = S["accts"][a]
-    return A["cash"] + sum(p["blocked"] for it in S["intents"].values() if it["status"] == "OPEN" for aa, p in it["pos"].items() if aa == a)
+    return A["cash"] + sum(p["blocked"] for it in S["intents"].values() if it["status"] == "OPEN" or (a == STRICT and it.get("strict")) for aa, p in it["pos"].items() if aa == a)
 
 def _accts_for(tag):
     return [a for a, _, tags in ACCTS if tag in tags]
@@ -483,7 +505,9 @@ def _open_swing(rule, exit_due, why):
             if ex is None: raise RuntimeError("no suitable expiry in the instrument list")
             if st == "WA": k1, k2 = round(spot / 50) * 50, round((spot + 600 * spot / 23500) / 50) * 50
             else: k1, k2 = round((spot - W) / 50) * 50, round((spot + W) / 50) * 50
+            book_t = time.time()
             rows = _chain(ex); L, Sh = _leg(rows, "CE", k1), _leg(rows, "CE", k2)
+            L["book_t"] = Sh["book_t"] = book_t
             debit = _buy_px(L) - _sell_px(Sh)
             if debit <= 0: raise RuntimeError(f"bad spread price {debit}")
             accts = list(dict.fromkeys(a for t in tags for a in _accts_for(t)))
@@ -513,8 +537,9 @@ def _open_q(exit_due, why):
     """Q: sell the monthly put ~6% below Nifty, buy the one ~9% below, hold to expiry."""
     spot = _spot()
     if not spot: raise RuntimeError("no fresh Nifty price")
-    ex = date.fromisoformat(exit_due); rows = _chain(ex)
+    ex = date.fromisoformat(exit_due); book_t = time.time(); rows = _chain(ex)
     A, B = _leg(rows, "PE", round(spot * 0.94 / 50) * 50), _leg(rows, "PE", round(spot * 0.91 / 50) * 50)
+    A["book_t"] = B["book_t"] = book_t
     if B["strike"] >= A["strike"]: raise RuntimeError("bad Q strikes")
     credit = _sell_px(A) - _buy_px(B)
     if credit <= 0: raise RuntimeError(f"bad Q credit {credit}")
@@ -522,17 +547,37 @@ def _open_q(exit_due, why):
                  unit_pts=-credit, accts=_accts_for("Q"), spot=spot, exit_due=exit_due, why=why, extra=dict(width=A["strike"] - B["strike"]),
                  label=f"{ex:%d %b} {A['strike']:.0f}/{B['strike']:.0f} PE credit spread (monthly, held to expiry)")
 
-def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, exit_due=None, side=1, extra=None):
+def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, exit_due=None, side=1, extra=None, strict=False):
+    if not strict and "core" in accts:
+        with LOCK:
+            comparison = S.get("strict_comparison")
+            if comparison:
+                if sum(it.get("strict", False) for it in S["intents"].values()) >= STRICT_OPEN_LIMIT:
+                    comparison["missed"] += 1
+                    comparison["last_skip"] = "comparison position limit"
+                    _save()
+                else:
+                    try:
+                        _open_intent(kind, rule, struct, legs, unit_pts, [STRICT], spot, label, why,
+                                     exit_due, side, extra, strict=True)
+                    except Exception as error:
+                        _err("strict comparison entry", error)
     lot = int(g("LOT", 65) or 65)
     with LOCK:
-        S["seq"] += 1; iid = f"S{_now():%Y%m%d}-{S['seq']:03d}"
+        if strict:
+            comparison = S["strict_comparison"]
+            comparison["seq"] = comparison.get("seq", 0) + 1
+            iid = f"STRICT-{comparison['seq']}"
+        else:
+            S["seq"] += 1
+            iid = f"S{_now():%Y%m%d}-{S['seq']:03d}"
         it = dict(id=iid, kind=kind, rule=rule, struct=struct, legs=legs, unit_pts=_r(unit_pts), spot_in=_r(spot), side=side, label=label, why=why,
                   t_in=_ts(), day_in=str(date.today()), exit_due=exit_due, stop_spot=_r(spot * (1 - CFG["stop_pct"] / 100)) if kind == "swing" else None,
-                  status="OPEN", pos={}, skipped={}, mark=None)
+                  status="OPEN", pos={}, skipped={}, mark=None, strict=strict)
         if extra: it.update(extra)
         for a in accts:
             A = S["accts"][a]; eq = _equity(a); unit = unit_pts * lot
-            sz = ACCT_SIZE.get(a)
+            sz = ACCT_SIZE.get("core" if strict else a)
             if kind == "credit":
                 ml = (it["width"] + unit_pts) * lot                  # most a lot can lose: strike width minus the credit
                 lots = min(max(int(eq // Q_PER_LOT), 1), int(A["cash"] // ml), 200); blocked = lots * ml
@@ -548,11 +593,24 @@ def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, ex
             qty = lots * lot
             orders = [("B" if l["side"] > 0 else "S", l["px"], qty) for l in legs]
             fee = _fees(orders)
+            if strict:
+                prices, reason = _strict_prices(legs, legs, True, qty)
+                if prices is None or blocked + fee > A["cash"]:
+                    it["skipped"][a] = reason or "insufficient cash including fees"
+                    continue
             A["cash"] -= blocked + fee; A["fees"] += fee
             it["pos"][a] = dict(lots=lots, qty=qty, blocked=round(blocked, 2), fee_in=round(fee, 2))
         if not it["pos"]:
+            if strict:
+                comparison = S["strict_comparison"]
+                comparison["missed"] += 1
+                comparison["last_skip"] = it["skipped"].get(STRICT, "could not size entry")
+                _save()
+                return None
             _event(f"{RULE_NAME.get(rule, rule)}: no account could afford {label}", "warn"); return None
         S["intents"][iid] = it; _save()
+    if strict:
+        return iid
     _fill_log(it, "entry", legs, [l["px"] for l in legs], spot)
     _event(f"{'SOLD (credit)' if kind == 'credit' else 'BOUGHT'} {RULE_NAME.get(rule, rule)} - {label} at {unit_pts:.2f} pts (Nifty {spot:,.1f}) for " +
            ", ".join(f"{ANAME[a]} {p['lots']} lot" for a, p in it["pos"].items()), "trade")
@@ -564,35 +622,64 @@ def _close_intent(iid, reason):
         if not it or it["status"] not in ("OPEN", "QUEUED"): return
         it["status"] = "CLOSING"
     try:
-        if it["kind"] == "credit" and str(date.today()) > it["exit_due"]:      # expired while the app was off: settle at the expiry-day close
-            st = [r_[4] for r_ in DATA["daily"] if r_[0] == it["exit_due"]]
-            if not st: raise RuntimeError("expiry-day close not loaded yet")
-            spot = float(st[0]); qs = [dict(ltp=max(l["strike"] - spot, 0)) for l in it["legs"]]; exit_px = [q["ltp"] for q in qs]; reason += " (settled at the expiry close)"
+        strict = it.get("strict", False)
+        expiry = it["legs"][0].get("expiry") if strict else it["exit_due"]
+        settled = bool(expiry and str(date.today()) > expiry and (strict or it["kind"] == "credit"))
+        if settled:
+            st = [row[4] for row in DATA["daily"] if row[0] == expiry]
+            if not st:
+                raise RuntimeError("expiry-day close not loaded yet")
+            spot = float(st[0])
+            qs = [dict(ltp=max(spot - leg["strike"], 0) if leg["typ"] == "CE"
+                       else max(leg["strike"] - spot, 0)) for leg in it["legs"]]
+            exit_px = [q["ltp"] for q in qs]
+            reason += " (settled at the expiry close)"
         else:
-            qs = _live_legs(it); spot = _spot() or _f((it.get("mark") or {}).get("spot")) or it["spot_in"]
-            exit_px = [(_sell_px(q) if l["side"] > 0 else _buy_px(q)) for l, q in zip(it["legs"], qs)]
+            spot = _spot() or _f((it.get("mark") or {}).get("spot")) or it["spot_in"]
+            if it.get("strict"):
+                qs = [_quote(leg["key"]) for leg in it["legs"]]
+                exit_px, failure = _strict_prices(it["legs"], qs, False, it["pos"][STRICT]["qty"])
+                if exit_px is None:
+                    with LOCK:
+                        if not it.get("pending_exit"):
+                            S["strict_comparison"]["delayed"] += 1
+                        it.update(status="OPEN", pending_exit=reason, pending_failure=failure,
+                                  retry_at=time.time() + 20)
+                        _save()
+                    return
+            else:
+                qs = _live_legs(it)
+                exit_px = [(_sell_px(q) if l["side"] > 0 else _buy_px(q)) for l, q in zip(it["legs"], qs)]
         value = sum(l["side"] * p for l, p in zip(it["legs"], exit_px))          # what the position is worth per unit now
         with LOCK:
             for a, p in it["pos"].items():
                 A = S["accts"][a]; qty = p["qty"]
-                fee = _fees([("S" if l["side"] > 0 else "B", px, qty) for l, px in zip(it["legs"], exit_px)])
+                fee = 0.0 if strict and settled else _fees([("S" if l["side"] > 0 else "B", px, qty) for l, px in zip(it["legs"], exit_px)])
                 gross = (value - it["unit_pts"]) * qty
                 net = gross - fee - p["fee_in"]
                 A["cash"] += p["blocked"] + gross - fee; A["fees"] += fee; A["realized"] += net; A["n"] += 1
                 if net > 0: A["wins"] += 1; A["gw"] += net
                 else: A["gl"] += -net
-                _append(_p("swing_trades.csv"), TRADE_COLS, dict(acct=a, intent=iid, rule=it["rule"], kind=it["kind"], struct=it["struct"], label=it["label"],
+                if not strict: _append(_p("swing_trades.csv"), TRADE_COLS, dict(acct=a, intent=iid, rule=it["rule"], kind=it["kind"], struct=it["struct"], label=it["label"],
                         lots=p["lots"], qty=qty, entry_time=it["t_in"], exit_time=_ts(), entry_spot=it["spot_in"], exit_spot=_r(spot), entry_pts=it["unit_pts"],
                         exit_pts=_r(value), gross=_r(gross), fees=_r(fee + p["fee_in"]), net=_r(net), reason=reason, blocked=_r(p["blocked"]),
                         days_held=(date.today() - date.fromisoformat(it["day_in"])).days, notes=it.get("why", "")[:160]))
             it.update(status="CLOSED", t_out=_ts(), exit_value=_r(value), spot_out=_r(spot), reason=reason, exit_px=[_r(x) for x in exit_px])
-            S["closed"] = (S.get("closed") or [])[-300:] + [dict((k, it[k]) for k in ("id", "kind", "rule", "struct", "label", "t_in", "t_out", "unit_pts", "exit_value", "spot_in", "spot_out", "reason"))]
+            if not it.get("strict"): S["closed"] = (S.get("closed") or [])[-300:] + [dict((k, it[k]) for k in ("id", "kind", "rule", "struct", "label", "t_in", "t_out", "unit_pts", "exit_value", "spot_in", "spot_out", "reason"))]
             del S["intents"][iid]; _save()
+        if it.get("strict"):
+            return
         _fill_log(it, "exit", qs, exit_px, spot)
         _event(f"{'CLOSED' if it['kind'] == 'credit' else 'SOLD'} {RULE_NAME.get(it['rule'], it['rule'])} - {it['label']}: {it['unit_pts']:.2f} -> {value:.2f} pts ({reason})", "trade")
     except Exception as e:
         with LOCK:
-            if iid in S["intents"]: S["intents"][iid].update(status="OPEN", retry_at=time.time() + 20)
+            if iid in S["intents"]:
+                it.update(status="OPEN", retry_at=time.time() + 20)
+                if it.get("strict"):
+                    if not it.get("pending_exit"):
+                        S["strict_comparison"]["delayed"] += 1
+                    it["pending_exit"] = reason
+                    _save()
         _err(f"close {iid}", e)
 
 
@@ -721,7 +808,12 @@ def _mark(nw):
     spot = _spot()
     for it in list(S["intents"].values()):
         qs = [_quote(l["key"]) for l in it["legs"]]
-        if all(_fresh(q) for q in qs):
+        if it.get("strict"):
+            prices, _ = _strict_prices(it["legs"], qs, False, 0)
+            if prices is not None:
+                val = sum(leg["side"] * price for leg, price in zip(it["legs"], prices))
+                it["mark"] = dict(value=_r(val), t=_ts(nw), spot=_r(spot))
+        elif all(_fresh(q) for q in qs):
             val = sum(l["side"] * (_sell_px(q) if l["side"] > 0 else _buy_px(q)) for l, q in zip(it["legs"], qs))
             it["mark"] = dict(value=_r(val), t=_ts(nw), spot=_r(spot))
         elif spot: it.setdefault("mark", {}); it["mark"] = dict(it["mark"] or {}, spot=_r(spot))
@@ -730,6 +822,10 @@ def _exit_checks(nw):
     spot = _spot(); hmv = nw.strftime("%H:%M")
     for it in list(S["intents"].values()):
         if it["status"] != "OPEN" or time.time() < it.get("retry_at", 0): continue
+        if it.get("pending_exit") or (it.get("strict") and str(date.today()) > it["legs"][0]["expiry"]):
+            JOBS.put(("close", dict(iid=it["id"], reason=it.get("pending_exit") or "expiry settlement")))
+            it["status"] = "QUEUED"
+            continue
         if it["kind"] == "swing":
             if it.get("exit_due_hit") == str(date.today()):
                 JOBS.put(("close", dict(iid=it["id"], reason="planned exit (retry)"))); it["status"] = "QUEUED"; continue
@@ -759,6 +855,11 @@ def _eod(nw):
     for a, A in S["accts"].items():
         book = _equity(a); mtm = book + _unreal(a)
         A["eq_hist"] = [x for x in A["eq_hist"] if x[0] != today] + [[today, round(book), round(mtm)]]
+        if a == STRICT:
+            A["peak"] = max(A.get("peak", A["start"]), mtm)
+            A["maxdd"] = min(A.get("maxdd", 0.0), (mtm / A["peak"] - 1) * 100)
+            A["eq_hist"] = A["eq_hist"][-STRICT_HISTORY:]
+            continue
         _append(_p("swing_equity.csv"), EQ_COLS, dict(day=today, acct=a, book=round(book), mtm=round(mtm), cash=round(A["cash"]), interest=round(A["interest"]),
                                                      open_positions=sum(1 for it in S["intents"].values() if a in it["pos"])))
     bars = _today_bars()
@@ -912,7 +1013,40 @@ def _mix_view(V):
                 today=f(c["today"], t["today"]), today_n=c["today_n"] + t["today_n"], hist=hist, months=ms[-36:], trades=tr[:150],
                 open=c["open"] + t["open"], backtest=bt, virtual=True, since=(S.get("mix_ref") or {}).get("day"))
 
-def snapshot():
+def _strict_view(core):
+    comparison = S.get("strict_comparison")
+    if not comparison:
+        return None
+    a = S["accts"][STRICT]
+    value = round(_equity(STRICT) + _unreal(STRICT))
+    today = str(date.today())
+    points = {d: mtm for d, _, mtm in a["eq_hist"]}
+    points[today] = value
+    if len(a["eq_hist"]) < STRICT_HISTORY:
+        points.setdefault(comparison["since"], round(a["start"]))
+    matching = {d: mtm for d, _, mtm in core["hist"] if d in points}
+    if comparison["since"] in points:
+        matching.setdefault(comparison["since"], round(a["start"]))
+    def drawdown(series, peak, worst=0.0):
+        for _, equity in series:
+            peak = max(peak, equity)
+            worst = min(worst, (equity / peak - 1) * 100)
+        return round(worst, 2)
+    original = sorted(matching.items())
+    strict = sorted(points.items())
+    elapsed = (date.today() - date.fromisoformat(comparison["since"])).days
+    pending = sum(bool(it.get("pending_exit")) for it in S["intents"].values() if it.get("strict"))
+    return dict(**comparison, start=a["start"], original=original, strict=strict, pending=pending,
+                baseline_fees=round(core["fees"] - comparison["fees_at_start"], 2),
+                baseline_trades=core["n"] - comparison["trades_at_start"], fees=round(a["fees"], 2),
+                trades=a["n"],
+                original_dd=drawdown([(d, mtm) for d, _, mtm in S["accts"]["core"]["eq_hist"]
+                                      if d >= comparison["since"]] + [(today, core["mtm"])], a["start"]),
+                strict_dd=drawdown([(today, value)], a.get("peak", a["start"]), a.get("maxdd", 0.0)),
+                days=elapsed)
+
+
+def snapshot(include_comparison=False):
     if not READY: return dict(ready=False)
     with LOCK:
         acd = S.get("acd") or {}; tr = _read(_p("swing_trades.csv"))
@@ -921,7 +1055,8 @@ def snapshot():
         except Exception as e: _err("split view", e)
         try: fq = _fill_quality()
         except Exception as e: fq = None; _err("fill quality", e)
-        return dict(ready=True, enabled=S["enabled"], created=S["created"], cfg=CFG, accts=views, q_per_lot=Q_PER_LOT, fillq=fq,
+        extra = {"strict_comparison": _strict_view(next(v for v in views if v["id"] == "core"))} if include_comparison else {}
+        return dict(**extra, ready=True, enabled=S["enabled"], created=S["created"], cfg=CFG, accts=views, q_per_lot=Q_PER_LOT, fillq=fq,
                     plan=S.get("plan"), preview=S.get("preview"), acd=dict((k, acd.get(k)) for k in ("day", "status", "gap", "prev_nr7", "A", "C", "D", "fired", "done", "prev_close", "src", "fired_ac", "fired_all")) if acd else None,
                     d1m_days=len(S["d1m"]), data=dict(daily_day=DATA["daily_day"], daily_last=DATA["daily"][-1][0] if DATA["daily"] else None, holidays_ok=DATA["hol_ok"]),
                     events=list(reversed(EVENTS[-60:])), err=S.get("last_err"), now=_ts(), lot=g("LOT"))
@@ -929,6 +1064,21 @@ def snapshot():
 def _command(j):
     cmd = j.get("cmd")
     with LOCK:
+        if cmd == "start_strict_comparison":
+            if S.get("strict_comparison"):
+                return True, ""
+            if any("core" in it["pos"] for it in S["intents"].values()):
+                return False, "Start the comparison when Core has no open positions"
+            core = S["accts"]["core"]
+            if core["cash"] <= 0:
+                return False, "Core needs a positive starting balance"
+            a = _new_acct()
+            a.update(start=core["cash"], cash=core["cash"])
+            S["accts"][STRICT] = a
+            S["strict_comparison"] = dict(since=str(date.today()), missed=0, delayed=0, last_skip="",
+                                          fees_at_start=round(core["fees"]), trades_at_start=core["n"])
+            _save()
+            return True, ""
         if cmd == "enable": S["enabled"] = bool(j.get("on")); _save(); _event("auto-trading " + ("ON" if S["enabled"] else "PAUSED")); return True, ""
         if cmd == "realfill":                # you traded this for real: log your actual price next to the paper one
             fl = [r for r in _read(_p("swing_fills.csv")) if r["intent"] == j.get("intent") and r["stage"] == j.get("stage")]
@@ -960,7 +1110,7 @@ def register_routes(app):
     from flask import jsonify, request, Response
     @app.route("/api/swing/state", endpoint="swing_state")
     def _state():
-        try: return jsonify(snapshot())
+        try: return jsonify(snapshot(request.args.get("compare") == "1"))
         except Exception as e: return jsonify(ready=False, error=str(e)), 500
     @app.route("/api/swing/cmd", methods=["POST"], endpoint="swing_cmd")
     def _cmd():

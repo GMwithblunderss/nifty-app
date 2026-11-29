@@ -103,7 +103,7 @@ SIG_VWX_QUIET = 10; SIG_VWX_HOLD = 15     # quiet minutes with no same-side turn
 SIG_RVOL_MIN = 1.5; SIG_SLOPE_MIN = 10; SIG_COOLDOWN_MIN = 10
 START_EQUITY    = 500000      # default paper-account starting equity in Rs (you are asked on first run; changeable via "Clear all" in the dashboard)
 PORT            = int(os.environ.get("PORT", 8050))   # Render tells us which port to use
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spread_data")
+DATA_DIR = persist.DATA_DIR
 # ===============================================================================================================
 
 EDITABLE = {"SC_MIN_MOVE": float,
@@ -662,7 +662,10 @@ def on_message(m):
             if _f(ltpc.get("cp")) is not None: q["cp"] = _f(ltpc["cp"])
             lv = ((src.get("marketLevel") or {}).get("bidAskQuote") or []); fd = src.get("firstDepth")
             top = lv[0] if lv else fd
-            if top: q["bid"] = _f(top.get("bidP")); q["ask"] = _f(top.get("askP"))
+            if top:
+                q.update(bid=_f(top.get("bidP")), ask=_f(top.get("askP")),
+                         bidq=_f(top.get("bidQ")), askq=_f(top.get("askQ")),
+                         book_t=time.time())
             og = src.get("optionGreeks")
             if og:
                 for k in ("delta", "theta", "gamma", "vega"): q[k] = _f(og.get(k))
@@ -1969,7 +1972,7 @@ def api_settings():
 # It never changes a signal, the verdict, a trade or the dashboard. It only reads what the signal engine already computed
 # and appends rows to ./signal_research/. Every function is wrapped so an error here can never stop the engine.
 SIGNAL_RESEARCH_ON = True
-SR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signal_research")
+SR_DIR = persist.SR_DIR
 SR_SCHEMA = 1
 SR_HORIZONS = (1, 5, 15, 30)                  # minutes after the original signal timestamp
 SR_INSTR = ("SPOT", "FUT")                    # every horizon is measured on NIFTY spot and on the NIFTY futures contract

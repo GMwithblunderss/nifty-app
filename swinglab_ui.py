@@ -42,9 +42,9 @@ const swSgn=v=>v==null||isNaN(v)?'–':(v>0?'+':'')+swInr(v).replace('−','−'
 const swPct=(v,d=1)=>v==null||isNaN(v)?'–':(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(d)+'%';
 const swC=v=>v>0?'up':v<0?'dn':'';
 const swEsc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function swLoad(){try{const d=await (await fetch('/api/swing/state')).json();swLast=d;swRender(d);}catch(e){$('swBox').innerHTML='<p style="color:#ef5350">Could not load the Swing lab: '+e+'</p>';}}
+async function swLoad(){try{const d=await (await fetch('/api/swing/state'+(swSub==='compare'?'?compare=1':''))).json();swLast=d;swRender(d);}catch(e){$('swBox').innerHTML='<p style="color:#ef5350">Could not load the Swing lab: '+e+'</p>';}}
 function swCmd(o){return post('/api/swing/cmd',o).then(()=>swLoad());}
-function swGo(s){swSub=s;try{localStorage.setItem('swSub',s);}catch(e){}if(swLast)swRender(swLast);}
+function swGo(s){swSub=s;try{localStorage.setItem('swSub',s);}catch(e){}if(swLast)swRender(swLast);if(s==='compare')swLoad();}
 setInterval(()=>{if(view==='swing')swLoad();},2000);
 
 function swChart(series,h=240){
@@ -68,10 +68,36 @@ function swRender(d){
  if(!d.ready){$('swBox').innerHTML='<p style="color:var(--mut)">The Swing lab is starting…</p>';return;}
  $('swHead').innerHTML='<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:4px 0"><h3 style="margin:0">🌊 Swing lab</h3><button class="'+(d.enabled?'green':'red')+'" onclick="swCmd({cmd:\'enable\',on:'+(!d.enabled)+'})">'+(d.enabled?'● AUTO-TRADING ON — click to pause':'○ PAUSED — click to start')+'</button>'
   +'<span class="swnote">Paper money only. Five separate accounts of '+swInr(d.cfg.start_cash)+' each trade the researched rules by themselves. Daily data: '+(d.data.daily_last?'up to '+d.data.daily_last:'<b style="color:#ffd54f">not loaded yet</b>')+(d.data.holidays_ok?'':' · holiday list unavailable (weekends only)')+'</span></div>';
- const tabs=[['overview','Overview',null]].concat(d.accts.map(a=>[a.id,a.name,a]));
+ const tabs=[['overview','Overview',null],['compare','Compare Core fills',null]].concat(d.accts.map(a=>[a.id,a.name,a]));
  $('swTabs').innerHTML=tabs.map(([k,n,a])=>'<button class="'+(swSub===k?'act':'')+'" onclick="swGo(\''+k+'\')">'+(a?'<span class="dot" style="background:'+SWC[k]+'"></span>':'')+swEsc(n)+(a?' <span class="pill '+swC(a.ret)+'">'+swPct(a.ret)+'</span>':'')+'</button>').join('');
  const a=d.accts.find(x=>x.id===swSub);
- (typeof keepView==='function'?keepView($('swBox'),a?swAcct(d,a):swOverview(d)):($('swBox').innerHTML=a?swAcct(d,a):swOverview(d)));}
+ const body=swSub==='compare'?swCompare(d.strict_comparison):a?swAcct(d,a):swOverview(d);
+ if(typeof keepView==='function')keepView($('swBox'),body);else $('swBox').innerHTML=body;}
+
+async function swStartCompare(){
+ try{
+  const r=await post('/api/swing/cmd',{cmd:'start_strict_comparison'});
+  const result=await r.json();
+  if(!r.ok||result.ok===false){alert(result.error||result.msg||'Could not start comparison');return;}
+  swLoad();
+ }catch(e){alert('Could not start comparison');}
+}
+function swCompare(c){
+ if(c===undefined)return '<div class="swbox">Loading comparison…</div>';
+ if(!c)return '<div class="swbox"><h4>Compare Core fills</h4><p>Start when Core has no open positions. Both lines begin at the same balance and follow the same signals.</p><button onclick="swStartCompare()">Start comparison</button></div>';
+ const last=pts=>pts[pts.length-1][1];
+ const row=(label,pts,dd,trades,fees)=>{
+  const value=last(pts),ret=value/c.start-1;
+  const cagr=c.days>=365&&value>0?swPct(100*(Math.pow(value/c.start,365.25/c.days)-1),2):'—';
+  return '<tr><td>'+label+'</td><td>'+swInr(value)+'</td><td>'+swPct(100*ret,2)+'</td><td>'+cagr+'</td><td>'+swPct(dd,2)+'</td><td>'+trades+'</td><td>'+swInr(fees)+'</td></tr>';
+ };
+ const series=[{name:'Current Core',color:'#9ccc65',pts:c.original,base:c.start},{name:'Strict Core',color:'#4f8ff7',pts:c.strict,base:c.start}];
+ return '<div class="swbox"><h4>Core paper fills</h4><p class="swnote">Since '+swEsc(c.since)+' · '+swInr(c.start)+' starting balance · latest 252 daily marks shown. CAGR appears after one year.</p>'
+  +swChart(series,260)+'<div class="tw"><table><tr><th>Fill model</th><th>Marked equity</th><th>Return</th><th>CAGR</th><th>Marked drawdown</th><th>Closed trades</th><th>Fees</th></tr>'
+  +row('Current Core',c.original,c.original_dd,c.baseline_trades,c.baseline_fees)+row('Strict Core',c.strict,c.strict_dd,c.trades,c.fees)
+  +'</table></div><p class="swnote">Missed entries: '+c.missed+' · delayed exits: '+c.delayed+' · exits still pending: '+c.pending+(c.last_skip?' · last missed entry: '+swEsc(c.last_skip):'')
+  +'. Strict exits use the existing streamed quotes and may wait if coverage ends. Both legs must qualify together.</p></div>';
+}
 
 function swPlanBox(d,kinds){
  const p=d.plan,pv=d.preview,fl=p&&p.flags,ent=e=>'<div class="plan"><div><b>'+swEsc(e.rule)+'</b> '+swEsc({P1:'Pullback in a strong trend',P2:'Bounce in a correction',P3:'Turn of the month',L1:'20-day trade (Core only)',Q:'Put spread after a dip (Core only)'}[e.rule])+' <span class="swnote">· '+(e.rule==='Q'?'held to the '+swEsc(e.exit_due)+' expiry':'exit at the open on '+swEsc(e.exit_due))+'</span></div><div>'+(e.skip?'<span class="tag bad">skip: '+swEsc(e.skip)+'</span>':'<span class="tag ok">trade</span>')+'</div><div class="why">'+swEsc(e.why)+'</div></div>';
