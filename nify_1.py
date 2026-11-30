@@ -583,7 +583,19 @@ def rest_poller():
                         d = v.get("depth") or {}
                         if d.get("buy"): q["bid"] = _f(d["buy"][0].get("price"))
                         if d.get("sell"): q["ask"] = _f(d["sell"][0].get("price"))
-                        ingest(key, {a: b for a, b in q.items() if b is not None})
+                        for side, depth_key in (("bid", "buy"), ("ask", "sell")):
+                            levels = d.get(depth_key) or []
+                            if levels and q.get(side) is not None:
+                                q[side + "q"] = _f(levels[0].get("quantity"))
+                        q = {a: b for a, b in q.items() if b is not None or a in ("bidq", "askq")}
+                        if "bid" in q or "ask" in q:
+                            complete = "bid" in q and "ask" in q
+                            q.update(quote_source="rest_market_quote" if complete else "rest_partial_book",
+                                     book_t=None, quote_received_t=time.time(), feed_tick_ms=None)
+                        ingest(key, q)
+                        if "bid" in q or "ask" in q:
+                            try: swinglab.audit_received_quote(key, q)
+                            except Exception: pass
                     feed_open = True
                 elif n % 20 == 0: print("REST quotes failed:", r.status_code, r.text[:150])
                 if n % 3 == 0:
@@ -665,7 +677,8 @@ def on_message(m):
             if top:
                 q.update(bid=_f(top.get("bidP")), ask=_f(top.get("askP")),
                          bidq=_f(top.get("bidQ")), askq=_f(top.get("askQ")),
-                         book_t=time.time())
+                         book_t=time.time(), quote_received_t=None, quote_source="websocket",
+                         feed_tick_ms=_f(m.get("currentTs")))
             og = src.get("optionGreeks")
             if og:
                 for k in ("delta", "theta", "gamma", "vega"): q[k] = _f(og.get(k))
@@ -675,6 +688,9 @@ def on_message(m):
             if len(RAW) < 4 and "|" in key and key != UNDERLYING_KEY: RAW.append(f)
             if q:
                 LAST_WS_SET(); ingest(key, q)
+                if top:
+                    try: swinglab.audit_received_quote(key, q, lv if lv else [top])
+                    except Exception: pass
                 if RECORD_TICKS and q.get("ltp") is not None and key not in EQ_KEYS.values(): record_tick(key, q, src, ltpc, lv, top)
     except Exception as e: print("tick parse error:", e)
 

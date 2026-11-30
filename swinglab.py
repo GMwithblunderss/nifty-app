@@ -18,6 +18,8 @@ Hooks in nify_1.py: init(globals()), feed_keys(), register_routes(app), inject(h
 and every error is caught, so the main app carries on whatever happens here.
 """
 import os, json, csv, time, threading, queue, math, shutil
+from collections import deque
+import bisect
 from datetime import datetime, timedelta, timezone, date
 from urllib.parse import quote as urlq
 
@@ -105,6 +107,334 @@ SIG_COLS = ["day", "source", "last_close", "ret10_rank", "close_pos", "rsi14", "
 G = {}; S = None; LOCK = threading.RLock(); READY = False; DIR = ""
 JOBS = queue.Queue(); DATA = dict(daily=[], daily_day=None, hol=set(), hol_ok=False, hol_day=None, fail=0.0, msg="")
 EVENTS = []          # recent events for the page
+FILL_JOB = threading.local()
+FILL_QUOTE_COLS = ("t_ist", "intent", "model", "rule", "stage", "target_seconds",
+                   "actual_seconds", "legs", "signed_touch_total_pts")
+
+
+class ExecutionReplay:
+    DELAYS_MS = (50, 100, 250, 500)
+    WINDOW_NS = 2_000_000_000
+    MAX_AGE_NS = 500_000_000
+    MAX_KEYS = 32
+    MAX_TICKS = 128
+    MAX_PENDING = 32
+    COLUMNS = ("time_ist", "intent", "model", "rule", "stage", "accounts", "units",
+               "delay_ms", "status", "paper_cash_cost", "replay_cash_cost", "extra_cost_inr",
+               "residuals", "unwind_cash_cost", "missed_cost_at_2s_inr", "legs",
+               "received_updates", "max_quote_gap_ms", "capture_overflow", "registration_ms",
+               "initial_books", "selection_mid_cash_cost", "replay_vs_mid_inr",
+               "paper_fees", "replay_fees", "fees_included", "policy")
+
+    def __init__(self, emit, clock=time.perf_counter_ns):
+        self.emit = emit
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.wake = threading.Event()
+        self.books = {}
+        self.pending = []
+        self.worker = None
+        self.metrics = dict(completed_fills=0, replay_rows=0, audit_bytes=0,
+                            capacity_skips=0, failed_reports=0, processing_ms=0.0)
+
+    @staticmethod
+    def number(value):
+        try:
+            value = float(value)
+            return value if value == value and abs(value) != float("inf") else None
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def snapshot(cls, quote, epoch, mono, levels=None):
+        def depth(side):
+            rows = levels if levels is not None else quote.get("audit_depth")
+            if rows is not None:
+                pairs = [(cls.number(row.get(side + "P")), cls.number(row.get(side + "Q")))
+                         for row in rows[:5]]
+            else:
+                pairs = [(cls.number(quote.get(side)), cls.number(quote.get(side + "q")))]
+            return tuple((price, qty) for price, qty in pairs if price and price > 0 and qty and qty > 0)
+        source = quote.get("quote_source", "unknown")
+        if source == "websocket":
+            received = quote.get("book_t")
+        else:
+            received = quote.get("quote_received_t")
+        known_at = mono - int(max(0, epoch - received) * 1e9) if received is not None else None
+        return dict(ns=mono, known_at=known_at, source=source,
+                    received_epoch=received, feed_tick_ms=quote.get("feed_tick_ms"),
+                    request_t=quote.get("request_t"), bid=cls.number(quote.get("bid")),
+                    ask=cls.number(quote.get("ask")), bids=depth("bid"), asks=depth("ask"))
+
+    def track(self, keys):
+        keys = list(dict.fromkeys(keys))
+        with self.lock:
+            required = {leg["key"] for job in self.pending for leg in job["legs"]}
+            keep = required | set(keys)
+            for key in list(self.books):
+                if key not in keep:
+                    del self.books[key]
+            for key in keys:
+                if key not in self.books and len(self.books) < self.MAX_KEYS:
+                    self.books[key] = deque(maxlen=self.MAX_TICKS)
+
+    def quote(self, key, quote, levels=None):
+        # This callback never performs file I/O or execution replay on the feed thread.
+        with self.lock:
+            if key not in self.books:
+                return
+            received = quote.get("book_t") or time.time()
+            snapshot = self.snapshot(quote, received, self.clock(), levels)
+            self.books[key].append(snapshot)
+
+    def submit(self, intent, stage, quotes, prices, selected_epoch):
+        if all(q.get("quote_source") == "settlement" for q in quotes):
+            return
+        now = self.clock()
+        registration_ms = max(0, (time.time() - selected_epoch) * 1000)
+        start = now - int(registration_ms * 1e6)
+        legs = [dict(key=leg["key"], side=leg["side"], strike=leg.get("strike"),
+                     expiry=leg.get("expiry"), typ=leg.get("typ")) for leg in intent["legs"]]
+        groups = {}
+        for account, position in intent["pos"].items():
+            groups.setdefault(position["qty"], []).append(account)
+        initial = []
+        for quote in quotes:
+            snap = self.snapshot(quote, time.time(), now)
+            # Chain payloads were available when selected. Raw exchange age is unknown.
+            # A missing receipt time stays unknown and is never an executable quote.
+            if snap["known_at"] is not None:
+                snap["ns"] = min(snap["known_at"], start)
+            initial.append(snap)
+        job = dict(intent=intent["id"], model="strict" if intent.get("strict") else "current",
+                   rule=intent["rule"], stage=stage, legs=legs, prices=list(prices), groups=groups,
+                   start=start, end=start + self.WINDOW_NS, initial=initial,
+                   registered=now, registration_ms=round(registration_ms, 3),
+                   epoch=selected_epoch, capacity=False)
+        with self.lock:
+            needed = {leg["key"] for leg in legs}
+            missing = needed - set(self.books)
+            if len(self.pending) >= self.MAX_PENDING or len(self.books) + len(missing) > self.MAX_KEYS:
+                self.metrics["capacity_skips"] += 1
+                return
+            for key in missing:
+                self.books[key] = deque(maxlen=self.MAX_TICKS)
+            self.pending.append(job)
+        self.wake.set()
+
+    @staticmethod
+    def asof(sequence, at):
+        pos = bisect.bisect_right([q["ns"] for q in sequence], at) - 1
+        return sequence[pos] if pos >= 0 else None
+
+    def execute(self, sequence, at, action, quantity, limit=None):
+        quote = self.asof(sequence, at)
+        result = dict(requested=quantity, filled=0, vwap=None, cash_cost=0.0,
+                      quote_age_ms=None, source=None, status="no_quote", arrival_offset_ms=None)
+        if quote is None:
+            return result
+        result["source"] = quote["source"]
+        result["quote_received_epoch"] = quote["received_epoch"]
+        result["feed_tick_ms"] = quote["feed_tick_ms"]
+        received = quote["known_at"]
+        if received is None:
+            result["status"] = "unknown_quote_age"
+            return result
+        age = at - received
+        result["quote_age_ms"] = round(age / 1e6, 3)
+        if age < 0 or age > self.MAX_AGE_NS:
+            result["status"] = "stale_quote"
+            return result
+        if not quote["bid"] or not quote["ask"] or quote["bid"] > quote["ask"]:
+            result["status"] = "invalid_book"
+            return result
+        levels = sorted(quote["asks"] if action > 0 else quote["bids"], reverse=action < 0)
+        if not levels:
+            result["status"] = "missing_size"
+            return result
+        spent = 0.0
+        remaining = quantity
+        for price, available in levels:
+            if limit is not None and (price > limit if action > 0 else price < limit):
+                break
+            fill = min(remaining, int(available))
+            spent += price * fill
+            remaining -= fill
+            if remaining <= 0:
+                break
+        filled = quantity - remaining
+        result.update(filled=filled, vwap=round(spent / filled, 6) if filled else None,
+                      cash_cost=action * spent,
+                      status="filled" if not remaining else "partial" if filled else "unfilled")
+        return result
+
+    def replay(self, job, captured, overflow, delay_ms, units, accounts, mode="visible_ioc"):
+        action = [leg["side"] * (1 if job["stage"] == "entry" else -1) for leg in job["legs"]]
+        # Buy protection first at entry, buy back the short first at exit.
+        order = sorted(range(len(action)), key=lambda i: -action[i])
+        at = job["start"] + delay_ms * 1_000_000
+        fills = [None] * len(action)
+        allowed = units
+        for index in order:
+            limit = job["prices"][index] if mode == "paper_price_limit_ioc" else None
+            fill = self.execute(captured[index], at, action[index], allowed, limit)
+            fill.update(leg=index, action="buy" if action[index] > 0 else "sell",
+                        arrival_offset_ms=round((at - job["start"]) / 1e6, 3))
+            fills[index] = fill
+            allowed = fill["filled"]
+            at += delay_ms * 1_000_000
+        complete = min(fill["filled"] for fill in fills)
+        residuals = [fill["filled"] - complete for fill in fills]
+        paper_cost = sum(sign * price * units for sign, price in zip(action, job["prices"]))
+        cost = sum(fill["cash_cost"] for fill in fills)
+        extra = cost - paper_cost if complete == units else None
+        unwinds = []
+        for i, residual in enumerate(residuals):
+            if residual:
+                unwind = self.execute(captured[i], job["end"], -action[i], residual)
+                unwind["leg"] = i
+                unwinds.append(unwind)
+        unwind_cost = sum(fill["cash_cost"] for fill in unwinds) if all(
+            fill["status"] == "filled" for fill in unwinds) else None
+        # Fixed 2-second mark on missing units. This is not whole-strategy opportunity cost.
+        missed_cost = 0.0
+        for i, fill in enumerate(fills):
+            missing = units - fill["filled"]
+            if not missing:
+                continue
+            end_fill = self.execute(captured[i], job["end"], action[i], missing)
+            if end_fill["status"] != "filled":
+                missed_cost = None
+                break
+            missed_cost += end_fill["cash_cost"] - action[i] * job["prices"][i] * missing
+        times = sorted({quote["ns"] for sequence in captured for quote in sequence
+                        if job["start"] <= quote["ns"] <= job["end"]})
+        gaps = [b-a for a, b in zip(times, times[1:])]
+        status = "filled" if complete == units else "partial" if any(f["filled"] for f in fills) else "unfilled"
+        if overflow or job["registration_ms"] > delay_ms:
+            status = "insufficient_capture"
+            extra = None
+        elif any(fill["requested"] and fill["status"] in
+                 ("no_quote", "unknown_quote_age", "stale_quote", "invalid_book", "missing_size")
+                 for fill in fills):
+            status = "insufficient_market_data"
+            extra = None
+        elif any(fill["requested"] and fill["source"] != "websocket" for fill in fills):
+            status = "snapshot_estimate"
+            extra = None
+        if len(job["legs"]) > 1 and len({leg["key"] for leg in job["legs"]}) != len(job["legs"]):
+            status = "duplicate_contract_unsupported"
+            extra = None
+        mids = [(q["bid"]+q["ask"])/2 if q["bid"] and q["ask"] and q["bid"] <= q["ask"]
+                else None for q in job["initial"]]
+        mid_cost = sum(sign * mid * units for sign, mid in zip(action, mids)) if all(
+            mid is not None for mid in mids) else None
+        return dict(intent=job["intent"], model=job["model"], rule=job["rule"], stage=job["stage"],
+                    accounts=json.dumps(accounts), units=units, delay_ms=delay_ms, status=status,
+                    paper_cash_cost=round(paper_cost, 4), replay_cash_cost=round(cost, 4),
+                    extra_cost_inr=round(extra, 4) if extra is not None else None,
+                    residuals=json.dumps(dict(units=residuals, unwind=unwinds)),
+                    unwind_cash_cost=round(unwind_cost, 4) if unwind_cost is not None else None,
+                    missed_cost_at_2s_inr=round(missed_cost, 4) if missed_cost is not None else None,
+                    legs=json.dumps(fills, separators=(",", ":")), received_updates=len(times),
+                    max_quote_gap_ms=round(max(gaps)/1e6, 3) if gaps else None,
+                    capture_overflow=overflow, registration_ms=job["registration_ms"],
+                    initial_books=json.dumps(job["initial"], separators=(",", ":")),
+                    selection_mid_cash_cost=round(mid_cost, 4) if mid_cost is not None else None,
+                    replay_vs_mid_inr=round(cost-mid_cost, 4) if mid_cost is not None and status == "filled" else None,
+                    paper_fees=None, replay_fees=None,
+                    fees_included=False, policy=mode)
+
+    def drain(self, now=None):
+        now = self.clock() if now is None else now
+        done = []
+        with self.lock:
+            waiting = []
+            for job in self.pending:
+                if now < job["end"]:
+                    waiting.append(job)
+                    continue
+                captured = []
+                overflow = False
+                for leg, initial in zip(job["legs"], job["initial"]):
+                    history = list(self.books.get(leg["key"], ()))
+                    if len(history) == self.MAX_TICKS and history[0]["ns"] > job["start"]:
+                        overflow = True
+                    sequence = [initial] + [q for q in history if q["ns"] <= job["end"]]
+                    sequence.sort(key=lambda q: q["ns"])
+                    captured.append(sequence)
+                done.append((job, captured, overflow))
+            self.pending = waiting
+        for job, captured, overflow in done:
+            start = time.perf_counter()
+            rows = []
+            for units, accounts in job["groups"].items():
+                for delay in self.DELAYS_MS:
+                    for mode in ("visible_ioc", "paper_price_limit_ioc"):
+                        rows.append(self.replay(job, captured, overflow, delay, units, accounts, mode))
+            try:
+                size = self.emit(job, rows)
+                with self.lock:
+                    self.metrics["completed_fills"] += 1
+                    self.metrics["replay_rows"] += len(rows)
+                    self.metrics["audit_bytes"] += size
+            except Exception:
+                with self.lock:
+                    self.metrics["failed_reports"] += 1
+            with self.lock:
+                self.metrics["processing_ms"] += (time.perf_counter()-start)*1000
+
+    def start(self):
+        if self.worker is not None:
+            return
+        def work():
+            while True:
+                self.wake.wait(0.25)
+                self.wake.clear()
+                self.drain()
+        self.worker = threading.Thread(target=work, name="fill-replay", daemon=True)
+        self.worker.start()
+
+    def summary(self):
+        with self.lock:
+            return dict(self.metrics, pending=len(self.pending), tracked_contracts=len(self.books),
+                        max_contracts=self.MAX_KEYS, max_quotes_per_contract=self.MAX_TICKS,
+                        max_pending=self.MAX_PENDING)
+
+EXECUTION_AUDIT = None
+
+
+def _emit_execution_report(job, rows):
+    now = datetime.fromtimestamp(job["epoch"], IST).isoformat(timespec="milliseconds")
+    path = _p("swing_execution_replay.csv")
+    previous_size = os.path.getsize(path) if os.path.exists(path) else 0
+    for row in rows:
+        row["time_ist"] = now
+        action = [leg["side"] * (1 if job["stage"] == "entry" else -1)
+                  for leg in job["legs"]]
+        paper_orders = [("B" if sign > 0 else "S", price, row["units"])
+                        for sign, price in zip(action, job["prices"])]
+        fills = json.loads(row["legs"])
+        replay_orders = [("B" if action[fill["leg"]] > 0 else "S", fill["vwap"], fill["filled"])
+                         for fill in fills if fill["filled"]]
+        for unwind in json.loads(row["residuals"])["unwind"]:
+            if unwind["filled"]:
+                sign = -action[unwind["leg"]]
+                replay_orders.append(("B" if sign > 0 else "S", unwind["vwap"], unwind["filled"]))
+        row["paper_fees"] = _fees(paper_orders)
+        row["replay_fees"] = _fees(replay_orders) if replay_orders else 0.0
+        if row["extra_cost_inr"] is not None:
+            row["extra_cost_inr"] = round(row["extra_cost_inr"] + row["replay_fees"] - row["paper_fees"], 4)
+        if row["replay_vs_mid_inr"] is not None:
+            row["replay_vs_mid_inr"] = round(row["replay_vs_mid_inr"] + row["replay_fees"], 4)
+        row["fees_included"] = True
+        _append(path, ExecutionReplay.COLUMNS, row)
+    return os.path.getsize(path) - previous_size
+
+
+def audit_received_quote(key, quote, levels=None):
+    if EXECUTION_AUDIT is not None:
+        EXECUTION_AUDIT.quote(key, quote, levels)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -152,14 +482,86 @@ def _err(where, e):
     if S is not None: S["last_err"] = f"{_ts()} {msg}"
     _event(msg, "error")
 
-def _fill_log(it, stage, quotes, px, spot):
+def _lag_ms(later, earlier):
+    return round((later - earlier) * 1000, 2) if earlier is not None else None
+
+
+def _audit_leg(leg, quote, stage, observed, price=None, qty=0):
+    bid, ask = _f(quote.get("bid")), _f(quote.get("ask"))
+    valid = bid is not None and ask is not None and 0 < bid <= ask
+    direction = 1 if (leg["side"] > 0) == (stage == "entry") else -1
+    touch = ask if direction > 0 else bid
+    if touch is not None and touch <= 0:
+        touch = None
+    mid = (bid + ask) / 2 if valid else None
+    shown = _f(quote.get("askq" if direction > 0 else "bidq"))
+    requested = quote.get("request_t")
+    received = quote.get("quote_received_t") or quote.get("book_t")
+    source = quote.get("quote_source", "unknown" if quote else "missing")
+    # A REST round-trip measures request duration. It cannot tell us the age of
+    # the quote at the exchange. A feed tick timestamp is not the last trade time.
+    age = _lag_ms(observed, received) if source == "websocket" else None
+    feed_tick = _f(quote.get("feed_tick_ms"))
+    mid_cost = direction * (price - mid) if price is not None and mid is not None else None
+    touch_cost = direction * (price - touch) if price is not None and touch is not None else None
+    price_basis = ("settlement" if source == "settlement" else
+                   "streamed_ask" if source == "websocket" and direction > 0 and touch is not None else
+                   "streamed_bid" if source == "websocket" and touch is not None else
+                   "option_chain_ask" if source == "option_chain" and direction > 0 and touch is not None else
+                   "option_chain_bid" if source == "option_chain" and touch is not None else
+                   "snapshot_touch" if touch is not None else
+                   "ltp_plus_0.5" if direction > 0 else "ltp_minus_0.5_floor_0.05")
+    return dict(
+        instrument=leg.get("key"), strike=leg.get("strike"), typ=leg.get("typ"),
+        expiry=leg.get("expiry"), side=leg["side"], action="buy" if direction > 0 else "sell",
+        bid=bid, ask=ask, ltp=_f(quote.get("ltp")), px=price, bidq=quote.get("bidq"),
+        askq=quote.get("askq"), qty=qty, shown_qty=shown,
+        size_status=("unknown" if shown is None else "enough" if shown >= qty else "short") if qty else None,
+        source=source, price_basis=price_basis if price is not None else None,
+        fallback_used=False if source == "settlement" else quote.get("fallback_used"),
+        fallback_reason=quote.get("fallback_reason"), fallback_policy=quote.get("fallback_policy"),
+        rejected_live_source=quote.get("rejected_live_source"),
+        rejected_live_book_t=quote.get("rejected_live_book_t"),
+        book_valid=valid, midpoint=_r(mid, 4), touch=_r(touch, 4),
+        full_gap_pts=_r(ask - bid, 4) if valid else None,
+        paid_vs_mid_pts=_r(mid_cost, 4), paid_vs_touch_pts=_r(touch_cost, 4),
+        paid_vs_mid_inr=_r(mid_cost * qty) if mid_cost is not None else None,
+        quote_received_epoch=received, feed_tick_ms=feed_tick,
+        websocket_cache_age_ms=age,
+        feed_tick_to_receipt_ms=_r(received * 1000 - feed_tick) if received is not None and feed_tick else None,
+        request_ms=_lag_ms(received, requested) if received is not None else None,
+    )
+
+
+def _fill_log(it, stage, quotes, px, spot, observed=None):
     try:
-        qty = max([p_["qty"] for p_ in it["pos"].values()] or [0])
-        legs = [dict(strike=l.get("strike"), typ=l.get("typ"), expiry=l.get("expiry"), side=l.get("side"), bid=_r((q or {}).get("bid")), ask=_r((q or {}).get("ask")),
-                     ltp=_r((q or {}).get("ltp")), px=_r(p), bidq=(q or {}).get("bidq"), askq=(q or {}).get("askq"), qty=qty) for l, q, p in zip(it["legs"], quotes, px)]
-        _append(_p("swing_fills.csv"), FILL_COLS, dict(t=_ts(), intent=it["id"], kind=it["kind"], rule=it["rule"], stage=stage, spot=_r(spot),
-                                                         unit_pts=it["unit_pts"] if stage == "entry" else it.get("exit_value"), legs=json.dumps(legs)))
-    except Exception as e: _err("fill log", e)
+        observed = time.time() if observed is None else observed
+        booked = time.time()
+        qty = max((p["qty"] for p in it["pos"].values()), default=0)
+        legs = [_audit_leg(leg, quote or {}, stage, observed, price, qty)
+                for leg, quote, price in zip(it["legs"], quotes, px)]
+        model = "strict" if it.get("strict") else "current"
+        for leg in legs:
+            leg.update(model=model, accounts={name: pos["qty"] for name, pos in it["pos"].items()},
+                       job_queued_epoch=getattr(FILL_JOB, "queued", None),
+                       job_started_epoch=getattr(FILL_JOB, "started", None),
+                       queue_wait_ms=_lag_ms(FILL_JOB.started, FILL_JOB.queued)
+                       if hasattr(FILL_JOB, "started") else None,
+                       price_selected_epoch=observed, fill_logged_epoch=booked,
+                       price_to_log_ms=_lag_ms(booked, observed))
+        _append(_p("swing_fills.csv"), FILL_COLS, dict(t=_ts(), intent=it["id"], kind=it["kind"],
+                rule=it["rule"], stage=stage, spot=_r(spot),
+                unit_pts=it["unit_pts"] if stage == "entry" else it.get("exit_value"), legs=json.dumps(legs)))
+        if EXECUTION_AUDIT is not None:
+            EXECUTION_AUDIT.submit(it, stage, quotes, px, observed)
+    except Exception as e:
+        _err("fill log", e)
+
+
+def _queue(job):
+    name, args = job
+    JOBS.put((name, args, time.time()))
+
 
 def _signal_log(plan):
     try:
@@ -199,7 +601,7 @@ def _new_state():
                 done={}, acd=None, d1m={}, last_err=None, mexp_seen=[], mix_ref=dict(day=str(date.today()), t8=CFG["start_cash"]))
 
 def init(globals_dict):
-    global G, S, DIR, READY
+    global G, S, DIR, READY, EXECUTION_AUDIT
     G = globals_dict
     DIR = os.path.join(g("DATA_DIR"), "swing"); os.makedirs(DIR, exist_ok=True)
     with LOCK:
@@ -218,6 +620,8 @@ def init(globals_dict):
         try: EVENTS[:] = []
         except Exception: pass
         READY = True; _save()
+    EXECUTION_AUDIT = ExecutionReplay(_emit_execution_report)
+    EXECUTION_AUDIT.start()
     threading.Thread(target=_worker, name="swing-worker", daemon=True).start()
     threading.Thread(target=_loop, name="swing-loop", daemon=True).start()
     _event("Swing Lab ready: " + ", ".join(n for _, n, _ in ACCTS))
@@ -226,7 +630,10 @@ def feed_keys():
     """Option legs the lab needs live quotes for (the app subscribes to these)."""
     try:
         if not READY or not S: return []
-        return [l["key"] for it in S["intents"].values() if it["status"] == "OPEN" and not it.get("strict") for l in it["legs"]]
+        keys = [l["key"] for it in S["intents"].values() if it["status"] == "OPEN" and not it.get("strict") for l in it["legs"]]
+        if EXECUTION_AUDIT is not None:
+            EXECUTION_AUDIT.track(keys)
+        return keys
     except Exception: return []
 
 
@@ -410,10 +817,12 @@ def _any_after(d):
     return None
 
 def _chain(expiry):
+    requested = time.time()
     d = _get(f"/v2/option/chain?instrument_key={urlq(g('UNDERLYING_KEY'), safe='')}&expiry_date={expiry}", timeout=20)
-    return d.get("data") or []
+    return d.get("data") or [], dict(quote_source="option_chain", request_t=requested, quote_received_t=time.time())
 
-def _leg(rows, typ, strike):
+def _leg(chain, typ, strike):
+    rows, timing = chain
     side = "call_options" if typ == "CE" else "put_options"; best = None
     for x in rows:
         o = x.get(side) or {}
@@ -423,12 +832,43 @@ def _leg(rows, typ, strike):
     if best is None or best[0] > 60: raise RuntimeError(f"no {typ} near {strike}")
     md = best[2].get("market_data") or {}
     return dict(key=best[2]["instrument_key"], strike=best[1], typ=typ, bid=_f(md.get("bid_price")), ask=_f(md.get("ask_price")), ltp=_f(md.get("ltp")),
-                bidq=_f(md.get("bid_qty")), askq=_f(md.get("ask_qty")))
+                bidq=_f(md.get("bid_qty")), askq=_f(md.get("ask_qty")), **timing)
 
 def _buy_px(q):
     a = _f(q.get("ask")); return a if a and a > 0 else (_f(q.get("ltp")) or 0) + 0.5
 def _sell_px(q):
     b = _f(q.get("bid")); return b if b and b > 0 else max((_f(q.get("ltp")) or 0) - 0.5, 0.05)
+
+def _live_book_failure(q, buying):
+    """Freshness belongs to the book update, not an LTP/Greek update."""
+    if not q: return "no streamed quote cached"
+    if q.get("quote_source") != "websocket": return "cached quote is not a streamed book"
+    received = _f(q.get("book_t"))
+    if received is None: return "streamed book timestamp missing"
+    age = time.time() - received
+    if not 0 <= age <= CFG["fresh_s"]: return "streamed book stale or timestamp invalid"
+    bid, ask = _f(q.get("bid")), _f(q.get("ask"))
+    price = ask if buying else bid
+    if price is None or not math.isfinite(price) or price <= 0:
+        return "streamed ask missing or invalid" if buying else "streamed bid missing or invalid"
+    if bid and ask and bid > ask: return "streamed book crossed"
+    return ""
+
+def _execution_quote(leg, fallback, buying, cached=None):
+    """Prefer received live touch; retain and explicitly label the old fallback."""
+    live = _quote(leg["key"]) if cached is None else cached
+    failure = _live_book_failure(live, buying)
+    if not failure:
+        return dict(live, request_t=None, fallback_used=False, fallback_reason=None,
+                    fallback_policy="live_touch_first_v1")
+    quote = dict(fallback or {})
+    price = _f(quote.get("ask" if buying else "bid"))
+    basis = "option-chain bid/ask" if price and price > 0 else "LTP estimate"
+    quote.update(fallback_used=True, fallback_reason=failure + "; used " + basis,
+                 fallback_policy="live_touch_first_v1",
+                 rejected_live_source=live.get("quote_source"),
+                 rejected_live_book_t=live.get("book_t"))
+    return quote
 
 def _strict_prices(legs, quotes, entry, qty):
     """Validate the complete spread at displayed touch prices."""
@@ -452,11 +892,12 @@ def _fees(orders):
         t = sum(p * q for _, p, q in orders); return 20 * len(orders) * 1.18 + t * 0.0005
 
 def _live_legs(it):
-    """Current quotes for an intent's legs: from the live feed when fresh, else from the option chain."""
+    """Live execution-side touch first; explicitly audited option-chain fallback."""
     out = []; need = []
     for l in it["legs"]:
         q = _quote(l["key"])
-        if _fresh(q): out.append(q)
+        if not _live_book_failure(q, l["side"] < 0):
+            out.append(_execution_quote(l, {}, l["side"] < 0, cached=q))
         else: out.append(None); need.append(l)
     if need:
         rows = {}
@@ -465,7 +906,7 @@ def _live_legs(it):
             if ex not in rows: rows[ex] = _chain(ex)
         for i, l in enumerate(it["legs"]):
             if out[i] is None:
-                x = _leg(rows[l["expiry"]], l["typ"], l["strike"]); out[i] = dict(bid=x["bid"], ask=x["ask"], ltp=x["ltp"], bidq=x["bidq"], askq=x["askq"])
+                out[i] = _execution_quote(l, _leg(rows[l["expiry"]], l["typ"], l["strike"]), l["side"] < 0)
     return out
 
 
@@ -509,7 +950,6 @@ def _open_swing(rule, exit_due, why):
             rows = _chain(ex); L, Sh = _leg(rows, "CE", k1), _leg(rows, "CE", k2)
             L["book_t"] = Sh["book_t"] = book_t
             debit = _buy_px(L) - _sell_px(Sh)
-            if debit <= 0: raise RuntimeError(f"bad spread price {debit}")
             accts = list(dict.fromkeys(a for t in tags for a in _accts_for(t)))
             _open_intent(kind="swing", rule=rule, struct=st, legs=[dict(L, side=1, expiry=str(ex), px=_buy_px(L)), dict(Sh, side=-1, expiry=str(ex), px=_sell_px(Sh))],
                          unit_pts=debit, accts=accts, spot=spot, exit_due=exit_due, why=why, extra=dict(stop_spot=None) if rule == "L1" else None,
@@ -542,12 +982,23 @@ def _open_q(exit_due, why):
     A["book_t"] = B["book_t"] = book_t
     if B["strike"] >= A["strike"]: raise RuntimeError("bad Q strikes")
     credit = _sell_px(A) - _buy_px(B)
-    if credit <= 0: raise RuntimeError(f"bad Q credit {credit}")
     _open_intent(kind="credit", rule="Q", struct="M", legs=[dict(A, side=-1, expiry=str(ex), px=_sell_px(A)), dict(B, side=1, expiry=str(ex), px=_buy_px(B))],
                  unit_pts=-credit, accts=_accts_for("Q"), spot=spot, exit_due=exit_due, why=why, extra=dict(width=A["strike"] - B["strike"]),
                  label=f"{ex:%d %b} {A['strike']:.0f}/{B['strike']:.0f} PE credit spread (monthly, held to expiry)")
 
-def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, exit_due=None, side=1, extra=None, strict=False):
+def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, exit_due=None, side=1, extra=None, strict=False, observed=None):
+    if not strict:
+        # Contract selection still uses the chain. Execution now checks the live
+        # cache rather than always booking that earlier chain snapshot.
+        quotes = [_execution_quote(leg, leg, leg["side"] > 0) for leg in legs]
+        legs = [dict(leg, **quote) for leg, quote in zip(legs, quotes)]
+        for leg in legs:
+            leg["px"] = _buy_px(leg) if leg["side"] > 0 else _sell_px(leg)
+        unit_pts = sum(leg["side"] * leg["px"] for leg in legs)
+        if not math.isfinite(unit_pts) or (unit_pts >= 0 if kind == "credit" else unit_pts <= 0):
+            raise RuntimeError("invalid spread value after live bid/ask pricing")
+        observed = time.time()
+    observed = time.time() if observed is None else observed
     if not strict and "core" in accts:
         with LOCK:
             comparison = S.get("strict_comparison")
@@ -559,7 +1010,7 @@ def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, ex
                 else:
                     try:
                         _open_intent(kind, rule, struct, legs, unit_pts, [STRICT], spot, label, why,
-                                     exit_due, side, extra, strict=True)
+                                     exit_due, side, extra, strict=True, observed=observed)
                     except Exception as error:
                         _err("strict comparison entry", error)
     lot = int(g("LOT", 65) or 65)
@@ -609,9 +1060,9 @@ def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, ex
                 return None
             _event(f"{RULE_NAME.get(rule, rule)}: no account could afford {label}", "warn"); return None
         S["intents"][iid] = it; _save()
+    _fill_log(it, "entry", legs, [l["px"] for l in legs], spot, observed)
     if strict:
         return iid
-    _fill_log(it, "entry", legs, [l["px"] for l in legs], spot)
     _event(f"{'SOLD (credit)' if kind == 'credit' else 'BOUGHT'} {RULE_NAME.get(rule, rule)} - {label} at {unit_pts:.2f} pts (Nifty {spot:,.1f}) for " +
            ", ".join(f"{ANAME[a]} {p['lots']} lot" for a, p in it["pos"].items()), "trade")
     return iid
@@ -630,7 +1081,7 @@ def _close_intent(iid, reason):
             if not st:
                 raise RuntimeError("expiry-day close not loaded yet")
             spot = float(st[0])
-            qs = [dict(ltp=max(spot - leg["strike"], 0) if leg["typ"] == "CE"
+            qs = [dict(quote_source="settlement", ltp=max(spot - leg["strike"], 0) if leg["typ"] == "CE"
                        else max(leg["strike"] - spot, 0)) for leg in it["legs"]]
             exit_px = [q["ltp"] for q in qs]
             reason += " (settled at the expiry close)"
@@ -650,6 +1101,7 @@ def _close_intent(iid, reason):
             else:
                 qs = _live_legs(it)
                 exit_px = [(_sell_px(q) if l["side"] > 0 else _buy_px(q)) for l, q in zip(it["legs"], qs)]
+        observed = time.time()
         value = sum(l["side"] * p for l, p in zip(it["legs"], exit_px))          # what the position is worth per unit now
         with LOCK:
             for a, p in it["pos"].items():
@@ -667,9 +1119,9 @@ def _close_intent(iid, reason):
             it.update(status="CLOSED", t_out=_ts(), exit_value=_r(value), spot_out=_r(spot), reason=reason, exit_px=[_r(x) for x in exit_px])
             if not it.get("strict"): S["closed"] = (S.get("closed") or [])[-300:] + [dict((k, it[k]) for k in ("id", "kind", "rule", "struct", "label", "t_in", "t_out", "unit_pts", "exit_value", "spot_in", "spot_out", "reason"))]
             del S["intents"][iid]; _save()
+        _fill_log(it, "exit", qs, exit_px, spot, observed)
         if it.get("strict"):
             return
-        _fill_log(it, "exit", qs, exit_px, spot)
         _event(f"{'CLOSED' if it['kind'] == 'credit' else 'SOLD'} {RULE_NAME.get(it['rule'], it['rule'])} - {it['label']}: {it['unit_pts']:.2f} -> {value:.2f} pts ({reason})", "trade")
     except Exception as e:
         with LOCK:
@@ -749,7 +1201,7 @@ def _acd_step(nw):
                     if one: A["done"] = True
                 else:
                     atr = _atr5(bars, k + 1)
-                    JOBS.put(("acd_open", dict(rule=name, k=k, side=s, atr=atr)))
+                    _queue(("acd_open", dict(rule=name, k=k, side=s, atr=atr)))
                     A["status"] = f"{RULE_NAME[name]} fired - {'buying a call' if s > 0 else 'buying a put'}"
         elif kd >= 60 and A["fired"] is None and not (A["prev_nr7"] and A["C"] is None and kd < 370):
             A["status"] = "no A/C/D signal today"
@@ -768,7 +1220,7 @@ def _ac_only_step(A, bars, kd, nw):
         start = datetime.combine(date.today(), datetime.min.time()).replace(tzinfo=IST) + timedelta(minutes=9 * 60 + 15 + k + 1)
         late = (nw - start).total_seconds(); A["fired_ac"] = dict(rule="C", k=k, side=s, at=f"{start:%H:%M}")
         if late > CFG["acd_late_s"]: A["ac_pending"] = False
-        else: JOBS.put(("acd_open", dict(rule="C", k=k, side=s, atr=_atr5(bars, k + 1), ac_only=True)))
+        else: _queue(("acd_open", dict(rule="C", k=k, side=s, atr=_atr5(bars, k + 1), ac_only=True)))
         break
 
 def _acd_open(rule, k, side, atr, ac_only=False):
@@ -794,7 +1246,8 @@ def _acd_open(rule, k, side, atr, ac_only=False):
 # ----------------------------------------------------------------------------- the loops
 def _worker():
     while True:
-        job, arg = JOBS.get()
+        job, arg, FILL_JOB.queued = JOBS.get()
+        FILL_JOB.started = time.time()
         try:
             if job == "open_swing": _open_swing(**arg)
             elif job == "close": _close_intent(**arg)
@@ -823,30 +1276,30 @@ def _exit_checks(nw):
     for it in list(S["intents"].values()):
         if it["status"] != "OPEN" or time.time() < it.get("retry_at", 0): continue
         if it.get("pending_exit") or (it.get("strict") and str(date.today()) > it["legs"][0]["expiry"]):
-            JOBS.put(("close", dict(iid=it["id"], reason=it.get("pending_exit") or "expiry settlement")))
+            _queue(("close", dict(iid=it["id"], reason=it.get("pending_exit") or "expiry settlement")))
             it["status"] = "QUEUED"
             continue
         if it["kind"] == "swing":
             if it.get("exit_due_hit") == str(date.today()):
-                JOBS.put(("close", dict(iid=it["id"], reason="planned exit (retry)"))); it["status"] = "QUEUED"; continue
+                _queue(("close", dict(iid=it["id"], reason="planned exit (retry)"))); it["status"] = "QUEUED"; continue
             if spot and it.get("stop_spot") and spot <= it["stop_spot"]:
-                JOBS.put(("close", dict(iid=it["id"], reason=f"2% stop (Nifty {spot:,.1f})"))); it["status"] = "QUEUED"
+                _queue(("close", dict(iid=it["id"], reason=f"2% stop (Nifty {spot:,.1f})"))); it["status"] = "QUEUED"
         elif it["kind"] == "credit":
             ts_ = str(date.today())
             if ts_ > it["exit_due"] or (ts_ == it["exit_due"] and hmv >= "15:15"):
-                JOBS.put(("close", dict(iid=it["id"], reason="expiry"))); it["status"] = "QUEUED"
+                _queue(("close", dict(iid=it["id"], reason="expiry"))); it["status"] = "QUEUED"
         elif it["kind"] == "overnight":
             if str(date.today()) > it["day_in"] and hmv >= "09:16":
-                JOBS.put(("close", dict(iid=it["id"], reason="next-day open (09:16)"))); it["status"] = "QUEUED"
+                _queue(("close", dict(iid=it["id"], reason="next-day open (09:16)"))); it["status"] = "QUEUED"
         else:
             if it["day_in"] != str(date.today()) or hmv >= "15:20":
-                JOBS.put(("close", dict(iid=it["id"], reason="15:20 close"))); it["status"] = "QUEUED"; continue
+                _queue(("close", dict(iid=it["id"], reason="15:20 close"))); it["status"] = "QUEUED"; continue
             if it.get("exit_rule") == "HOLD60":
-                if nw.strftime("%H:%M:%S") >= it["hold_until"]: JOBS.put(("close", dict(iid=it["id"], reason="60 minutes"))); it["status"] = "QUEUED"
+                if nw.strftime("%H:%M:%S") >= it["hold_until"]: _queue(("close", dict(iid=it["id"], reason="60 minutes"))); it["status"] = "QUEUED"
             elif spot:
                 adv = (spot - it["e_spot"]) * it["side"]
                 if adv <= it["stop_lvl"]:
-                    JOBS.put(("close", dict(iid=it["id"], reason=("trailing stop" if it["stop_lvl"] > -it["trail"] else "stop") + f" ({adv:+.1f} pts)"))); it["status"] = "QUEUED"
+                    _queue(("close", dict(iid=it["id"], reason=("trailing stop" if it["stop_lvl"] > -it["trail"] else "stop") + f" ({adv:+.1f} pts)"))); it["status"] = "QUEUED"
                 else:
                     it["best"] = max(it["best"], adv); it["stop_lvl"] = max(it["stop_lvl"], it["best"] - it["trail"])
 
@@ -879,7 +1332,7 @@ def _loop():
         try:
             nw = _now(); today = date.today(); ts = str(today); mn = _mins(nw)
             if S["enabled"] and time.time() - last_data > 300 and (DATA["daily_day"] != ts or DATA["hol_day"] != ts) and mn >= _hm("08:35"):
-                last_data = time.time(); JOBS.put(("data", {}))
+                last_data = time.time(); _queue(("data", {}))
             with LOCK:
                 _interest()
                 if DATA["daily_day"] == ts:
@@ -897,21 +1350,21 @@ def _loop():
                             S["done"]["swing"] = ts
                             for it in list(S["intents"].values()):
                                 if it["kind"] == "swing" and it["status"] == "OPEN" and it.get("exit_due", "9") <= ts:
-                                    JOBS.put(("close", dict(iid=it["id"], reason="planned exit at the open"))); it["status"] = "QUEUED"
+                                    _queue(("close", dict(iid=it["id"], reason="planned exit at the open"))); it["status"] = "QUEUED"
                                     it["exit_due_hit"] = ts
                             pl = S.get("plan")
                             if pl and pl.get("day") == ts:
                                 for e in pl["entries"]:
-                                    if not e.get("skip"): JOBS.put(("open_swing", dict(rule=e["rule"], exit_due=e["exit_due"], why=e["why"])))
+                                    if not e.get("skip"): _queue(("open_swing", dict(rule=e["rule"], exit_due=e["exit_due"], why=e["why"])))
                             elif pl is None or pl.get("day") != ts: _event("no swing plan for today (daily data missing) - swing entries skipped", "warn")
                         if mn >= _hm(CFG["swing_until"]) and S["done"].get("swing") != ts:
                             S["done"]["swing"] = ts; _event("the app was not running at the open: today's swing entries were skipped", "warn")
                             for it in list(S["intents"].values()):
                                 if it["kind"] == "swing" and it["status"] == "OPEN" and it.get("exit_due", "9") <= ts:
-                                    JOBS.put(("close", dict(iid=it["id"], reason="planned exit (late)"))); it["status"] = "QUEUED"
+                                    _queue(("close", dict(iid=it["id"], reason="planned exit (late)"))); it["status"] = "QUEUED"
                         if mn < _hm("15:20"): _acd_step(nw)
                         if _hm("15:20") <= mn < _hm("15:27") and S["done"].get("on") != ts and _spot():
-                            S["done"]["on"] = ts; JOBS.put(("on_open", {}))
+                            S["done"]["on"] = ts; _queue(("on_open", {}))
                 if trading and mn >= _hm(CFG["eod_at"]) and S["done"].get("eod") != ts:
                     S["done"]["eod"] = ts; _eod(nw); _save()
                 if trading and mn >= _hm(CFG["preview_at"]) and DATA["daily"] and (not S.get("preview") or S["preview"].get("made", "")[:10] != ts):
@@ -964,12 +1417,18 @@ REAL_COLS = ["t", "intent", "stage", "leg", "real_px", "paper_px", "note"]
 def _fill_quality():
     """How the paper fills compare with what the research assumed, and with your own real fills when you log them."""
     rows = _read(_p("swing_fills.csv")); out = {}
+    sources = dict(live=0, fallback=0, settlement=0, unknown=0)
     for r in rows:
         try: legs = json.loads(r["legs"])
         except Exception: continue
+        if legs and legs[0].get("model") == "strict": continue
         k = r["kind"]; d = out.setdefault(k, dict(kind=k, fills=0, legs=0, half_spread=0.0, paid_vs_mid=0.0, too_big=0, sized=0))
         d["fills"] += 1
         for l in legs:
+            if l.get("source") == "settlement": sources["settlement"] += 1
+            elif l.get("fallback_used") is True: sources["fallback"] += 1
+            elif l.get("fallback_used") is False: sources["live"] += 1
+            else: sources["unknown"] += 1  # Historical records were not classified.
             b, a, px = _f(l.get("bid")), _f(l.get("ask")), _f(l.get("px"))
             if not (b and a and px) or a < b: continue
             mid = (a + b) / 2; buying = (l.get("side", 1) > 0) == (r["stage"] == "entry")
@@ -984,7 +1443,8 @@ def _fill_quality():
     real = _read(_p("swing_realfills.csv")); diffs = [(_f(x["real_px"]) or 0) - (_f(x["paper_px"]) or 0) for x in real if _f(x.get("paper_px"))]
     sgn = [(1 if x["note"] == "buy" else -1) for x in real if _f(x.get("paper_px"))]
     worse = [dd * s_ for dd, s_ in zip(diffs, sgn)]
-    return dict(by_kind=sorted(res, key=lambda x: x["kind"]), real=dict(n=len(worse), avg_worse=_r(sum(worse) / len(worse)) if worse else None), real_rows=real[-30:])
+    return dict(by_kind=sorted(res, key=lambda x: x["kind"]), sources=sources,
+                real=dict(n=len(worse), avg_worse=_r(sum(worse) / len(worse)) if worse else None), real_rows=real[-30:])
 
 def _mix_view(V):
     """X% Core + (100-X)% 8% target, both scaled from the day Core started (never rebalanced). Changing X redraws the whole history with the new split."""
@@ -1097,11 +1557,15 @@ def _command(j):
         if cmd == "close":
             it = S["intents"].get(j.get("id"))
             if not it or it["status"] != "OPEN": return False, "no such open trade"
-            it["status"] = "QUEUED"; JOBS.put(("close", dict(iid=it["id"], reason="closed by hand"))); return True, ""
+            it["status"] = "QUEUED"; _queue(("close", dict(iid=it["id"], reason="closed by hand"))); return True, ""
         if cmd == "reset":
             if S["intents"]: return False, "close the open trades first"
+            if EXECUTION_AUDIT is not None and EXECUTION_AUDIT.summary()["pending"]:
+                return False, "Wait two seconds for the pending fill audit before resetting"
+            if EXECUTION_AUDIT is not None:
+                EXECUTION_AUDIT.track([])
             stamp = _now().strftime("%Y%m%d_%H%M%S"); arch = _p(f"archive_{stamp}"); os.makedirs(arch, exist_ok=True)
-            for f in ("swing_state.json", "swing_trades.csv", "swing_equity.csv", "swing_events.log", "swing_fills.csv", "swing_signals.csv", "swing_realfills.csv"):
+            for f in ("swing_state.json", "swing_trades.csv", "swing_equity.csv", "swing_events.log", "swing_fills.csv", "swing_signals.csv", "swing_realfills.csv", "swing_fill_quotes.csv", "swing_execution_replay.csv"):
                 if os.path.exists(_p(f)): shutil.move(_p(f), os.path.join(arch, f))
             d1m, me_ = S["d1m"], S.get("mexp_seen", []); S.clear(); S.update(_new_state()); S["d1m"] = d1m; S["mexp_seen"] = me_; _save(); _event("fresh accounts started (old data archived)"); return True, ""
     return False, "unknown command"
@@ -1116,12 +1580,24 @@ def register_routes(app):
     def _cmd():
         ok, msg = _command(request.json or {})
         return jsonify(ok=True) if ok else (jsonify(ok=False, error=msg), 400)
+    @app.route("/api/swing/execution-audit", endpoint="swing_execution_audit")
+    def _execution_status():
+        metrics = EXECUTION_AUDIT.summary() if EXECUTION_AUDIT is not None else {}
+        path = _p("swing_execution_replay.csv")
+        try:
+            metrics["csv_bytes"] = os.path.getsize(path)
+        except OSError:
+            metrics["csv_bytes"] = 0
+        metrics["available"] = EXECUTION_AUDIT is not None
+        return jsonify(metrics)
     @app.route("/api/swing/<name>.csv", endpoint="swing_csv")
     def _csv(name):
-        f = {"trades": "swing_trades.csv", "equity": "swing_equity.csv", "fills": "swing_fills.csv", "signals": "swing_signals.csv", "realfills": "swing_realfills.csv"}.get(name)
+        f = {"trades": "swing_trades.csv", "equity": "swing_equity.csv", "fills": "swing_fills.csv", "signals": "swing_signals.csv", "realfills": "swing_realfills.csv", "fillquotes": "swing_fill_quotes.csv", "execution": "swing_execution_replay.csv"}.get(name)
         if not f: return Response("not found", 404)
-        data = open(_p(f), "rb").read() if READY and os.path.exists(_p(f)) else b""
-        return Response(data, mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={f}"})
+        if READY and os.path.exists(_p(f)):
+            from flask import send_file
+            return send_file(_p(f), mimetype="text/csv", as_attachment=True, download_name=f, conditional=True)
+        return Response(b"", mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={f}"})
 
 
 # ----------------------------------------------------------------------------- the page

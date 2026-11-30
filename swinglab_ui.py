@@ -82,6 +82,22 @@ async function swStartCompare(){
   swLoad();
  }catch(e){alert('Could not start comparison');}
 }
+let swExecutionLast='';
+async function swExecutionAudit(){
+ const target=document.getElementById('swExecutionStatus');
+ if(!target)return;
+ target.textContent='Loading execution audit…';
+ try{
+  const r=await fetch('/api/swing/execution-audit');
+  if(!r.ok)throw new Error('Could not load audit');
+  const x=await r.json();
+  swExecutionLast='Completed fills: '+(x.completed_fills||0)+' · Replay rows: '+(x.replay_rows||0)
+   +' · Pending: '+(x.pending||0)+' · Capacity skips: '+(x.capacity_skips||0)
+   +' · Failed reports: '+(x.failed_reports||0)+' · CSV: '+((x.csv_bytes||0)/1000000).toFixed(3)+' MB'
+   +' · Replay processing: '+(x.processing_ms||0).toFixed(1)+' ms. Counters cover this app session.';
+  target.textContent=swExecutionLast
+ }catch(e){target.textContent=e.message;}
+}
 function swCompare(c){
  if(c===undefined)return '<div class="swbox">Loading comparison…</div>';
  if(!c)return '<div class="swbox"><h4>Compare Core fills</h4><p>Start when Core has no open positions. Both lines begin at the same balance and follow the same signals.</p><button onclick="swStartCompare()">Start comparison</button></div>';
@@ -131,16 +147,18 @@ function swOverview(d){
  h+=swFillBox(d);
  h+=swRules(d);
  h+='<div class="swbox"><h4>What the lab did</h4>'+(d.events.length?d.events.map(e=>'<div class="ev '+e.kind+'">'+swEsc(e.t.slice(5,16))+' · '+swEsc(e.msg)+'</div>').join(''):'<div class="swnote">Nothing yet.</div>')+'</div>';
- h+='<p style="margin-top:12px"><a class="btn" href="/api/swing/trades.csv" download>Download trades.csv</a> <a class="btn" href="/api/swing/equity.csv" download>Download equity.csv</a> <a class="btn" href="/api/swing/fills.csv" download>fills.csv</a> <a class="btn" href="/api/swing/signals.csv" download>signals.csv</a> <button class="red" onclick="if(confirm(\'Archive all Swing lab data and restart all accounts?\'))swCmd({cmd:\'reset\'})">Reset all accounts</button></p>';
+ h+='<p style="margin-top:12px"><a class="btn" href="/api/swing/trades.csv" download>Download trades.csv</a> <a class="btn" href="/api/swing/equity.csv" download>Download equity.csv</a> <a class="btn" href="/api/swing/fills.csv" download>fills.csv</a> <a class="btn" href="/api/swing/execution.csv" download>Execution replay CSV</a> <a class="btn" href="/api/swing/signals.csv" download>signals.csv</a> <button class="red" onclick="if(confirm(\'Archive all Swing lab data and restart all accounts?\'))swCmd({cmd:\'reset\'})">Reset all accounts</button></p>';
  if(d.err)h+='<p style="color:#ef5350">Last error: '+swEsc(d.err)+'</p>';
  return h;}
 
 function swFillBox(d){
  const f=d.fillq; if(!f)return '';
  const nm={swing:'Swing spreads (C, C+, L1)',credit:'Put spread (Q)',acd:'A/C/D intraday'};
- let h='<div class="swbox" style="margin-bottom:12px"><h4>Fill quality</h4><div class="swnote">Every paper fill is taken at the live ask (buying) or bid (selling). Here is what that cost per leg, against what the research assumed. "Bigger than shown" = our quantity was larger than the size on offer at that price, so a real order would have filled worse.</div>';
+ let h='<div class="swbox" style="margin-bottom:12px"><h4>Fill quality</h4><div class="swnote">Paper fills prefer the latest fresh streamed ask for buys and bid for sells. If unavailable, the option-chain quote or existing LTP estimate is used and flagged in the fill audit with the reason. "Bigger than shown" means the requested quantity exceeded the displayed size; execution of the full quantity at that price is uncertain.</div>';
+ if(f.sources)h+='<p class="swnote"><b>Audited leg fills:</b> streamed '+f.sources.live+' · fallback '+f.sources.fallback+' · settlement '+f.sources.settlement+' · older / unclassified '+f.sources.unknown+'. <a href="/api/swing/fills.csv" download>Download fill audit CSV</a> (each leg includes fallback_used, fallback_reason, source and price_basis).</p>';
  h+=f.by_kind.length?'<div class="tw"><table><tr><th>Trades</th><th>Fills</th><th>Legs</th><th>Half the bid-ask gap</th><th>Paid vs mid-price</th><th>Research assumed</th><th>Bigger than shown</th></tr>'
   +f.by_kind.map(x=>'<tr><td style="text-align:left">'+swEsc(nm[x.kind]||x.kind)+'</td><td>'+x.fills+'</td><td>'+x.legs+'</td><td>'+(x.half_spread==null?'–':x.half_spread+' pts')+'</td><td class="'+(x.paid_vs_mid!=null&&x.assumed!=null&&x.paid_vs_mid>x.assumed?'dn':'up')+'"><b>'+(x.paid_vs_mid==null?'–':x.paid_vs_mid+' pts')+'</b></td><td>'+(x.assumed==null?'–':x.assumed+' pts')+'</td><td>'+(x.too_big_pct==null?'–':x.too_big_pct+'%')+'</td></tr>').join('')+'</table></div>':'<div class="swnote">No fills yet.</div>';
+ h+='<details class="swbox"><summary>Execution audit</summary><p>Received-quote IOC replay at 50, 100, 250 and 500 ms per leg. Protective leg first. Each scenario uses its own order book. Quotes older than 500 ms or missing size are marked as insufficient data. Chain-only snapshots are labeled as estimates. The replay uses up to five received depth levels and includes fee estimates; residual unwind is reported separately. This models hypothetical execution from the feed received by this app.</p><button onclick="swExecutionAudit()">Check audit status</button> <a class="btn" href="/api/swing/execution.csv" download>Download replay CSV</a><div id="swExecutionStatus" class="swnote">'+swEsc(swExecutionLast)+'</div></details>';
  h+='<div class="swnote" style="margin-top:8px"><b>Your real fills</b>: '+(f.real.n?f.real.n+' logged; on average your real price was <b>'+f.real.avg_worse+' pts '+(f.real.avg_worse>0?'worse':'better')+'</b> than the paper fill.':'none logged yet.')+' When you trade a signal for real, log your price:</div>'
   +'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><input id="rfI" placeholder="trade id (e.g. S20261106-001)" style="width:190px"><select id="rfS"><option value="entry">entry</option><option value="exit">exit</option></select><input id="rfL" type="number" min="0" value="0" title="leg number (0 = first leg)" style="width:60px"><input id="rfP" type="number" step="0.05" placeholder="your price" style="width:110px"><button onclick="swCmd({cmd:\'realfill\',intent:document.getElementById(\'rfI\').value.trim(),stage:document.getElementById(\'rfS\').value,leg:+document.getElementById(\'rfL\').value,price:+document.getElementById(\'rfP\').value})">Log real fill</button> <a class="btn" href="/api/swing/realfills.csv" download>realfills.csv</a></div>';
  return h+'</div>';}
