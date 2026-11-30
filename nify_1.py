@@ -1733,6 +1733,40 @@ def engine():
 # ------------------------------------------------------------------ web server
 app = Flask(__name__); logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
+@app.after_request
+def compress_state_response(response):
+    """Losslessly gzip the frequently polled JSON when the browser accepts it."""
+    if (request.path not in ("/api/state", "/api/swing/state")
+            or request.method != "GET"
+            or response.status_code != 200
+            or not response.is_json
+            or response.is_streamed
+            or response.direct_passthrough
+            or response.headers.get("Content-Encoding")
+            or response.cache_control.no_transform):
+        return response
+    response.vary.add("Accept-Encoding")
+    if request.accept_encodings["gzip"] <= 0:
+        return response
+    body = response.get_data()
+    if len(body) < 1024:
+        return response
+    import gzip
+    started = time.perf_counter()
+    compressed = gzip.compress(body, compresslevel=1, mtime=0)
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    if len(compressed) >= len(body):
+        return response
+    response.set_data(compressed)
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["X-Uncompressed-Bytes"] = str(len(body))
+    response.headers.add("Server-Timing", f"gzip;dur={elapsed_ms:.3f}")
+    etag, _ = response.get_etag()
+    if etag is not None:
+        response.set_etag(etag, weak=True)
+    return response
+
+
 def series_info(kind):
     st = state
     if st.get("kind") == "SINGLE" and kind in ("short", "long", "spread"):
