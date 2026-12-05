@@ -36,15 +36,35 @@ PAGE = '<div class="page" id="vSwing"><div id="swHead"></div><div class="swtabs"
 JS = r"""
 /* ---------- Swing lab ---------- */
 let swSub=(()=>{try{return localStorage.getItem('swSub')||'overview';}catch(e){return 'overview';}})(), swLast=null;
+let swMode='original', swCapital=10, swCapitalBook='core', swRequest=0;
 const SWC={acd:'#ffb74d',c:'#4f8ff7',cplus:'#26a69a',c_acd:'#ab47bc',cplus_acd:'#ef5350',target8:'#26c6da',core:'#9ccc65',trust:'#d4e157',freq:'#ff8a65',p2ac:'#f06292',p12ac:'#7986cb',combo:'#ffa726',mix:'#ffd54f'};
 const swInr=v=>{if(v==null||isNaN(v))return '–';const a=Math.abs(v),s=v<0?'−':'';return a>=1e7?s+'₹'+(a/1e7).toFixed(2)+' Cr':a>=1e5?s+'₹'+(a/1e5).toFixed(2)+' L':s+'₹'+Math.round(a).toLocaleString('en-IN');};
 const swSgn=v=>v==null||isNaN(v)?'–':(v>0?'+':'')+swInr(v).replace('−','−');
 const swPct=(v,d=1)=>v==null||isNaN(v)?'–':(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(d)+'%';
 const swC=v=>v>0?'up':v<0?'dn':'';
 const swEsc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-async function swLoad(){try{const d=await (await fetch('/api/swing/state'+(swSub==='compare'?'?compare=1':''))).json();swLast=d;swRender(d);}catch(e){$('swBox').innerHTML='<p style="color:#ef5350">Could not load the Swing lab: '+e+'</p>';}}
+async function swLoad(){
+ const request=++swRequest, high=swMode==='capital';
+ try{
+  const url=high?'/api/swing/high-capital?'+new URLSearchParams({capital:swCapital,book:swCapitalBook})
+   :'/api/swing/state'+(swSub==='compare'?'?compare=1':swSub==='execution'?'?execution=1':'');
+  const response=await fetch(url), d=await response.json();
+  if(request!==swRequest)return;
+  if(!response.ok)throw Error(d.error||'Request failed');
+  if(high)swRenderCapital(d);else{swLast=d;swRender(d);}
+ }catch(e){if(request===swRequest)$('swBox').innerHTML='<p style="color:#ef5350">'+swEsc(e.message)+'</p>';}
+}
+function swModeToggle(){
+ swMode=swMode==='original'?'capital':'original';
+ $('swTabs').innerHTML='';
+ $('swBox').innerHTML='<p class="swnote">Loading Swing Lab…</p>';
+ swLoad();
+}
+function swModeButton(){
+ return '<button type="button" aria-pressed="'+(swMode==='capital')+'" onclick="swModeToggle()">'+(swMode==='capital'?'High Capital · switch to Original':'Original · switch to High Capital')+'</button>';
+}
 function swCmd(o){return post('/api/swing/cmd',o).then(()=>swLoad());}
-function swGo(s){swSub=s;try{localStorage.setItem('swSub',s);}catch(e){}if(swLast)swRender(swLast);if(s==='compare')swLoad();}
+function swGo(s){swSub=s;try{localStorage.setItem('swSub',s);}catch(e){}if(swLast)swRender(swLast);if(s==='compare'||s==='execution')swLoad();}
 setInterval(()=>{if(view==='swing')swLoad();},2000);
 
 function swChart(series,h=240){
@@ -67,12 +87,44 @@ function swChart(series,h=240){
 function swRender(d){
  if(!d.ready){$('swBox').innerHTML='<p style="color:var(--mut)">The Swing lab is starting…</p>';return;}
  $('swHead').innerHTML='<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:4px 0"><h3 style="margin:0">🌊 Swing lab</h3><button class="'+(d.enabled?'green':'red')+'" onclick="swCmd({cmd:\'enable\',on:'+(!d.enabled)+'})">'+(d.enabled?'● AUTO-TRADING ON — click to pause':'○ PAUSED — click to start')+'</button>'
-  +'<span class="swnote">Paper money only. Five separate accounts of '+swInr(d.cfg.start_cash)+' each trade the researched rules by themselves. Daily data: '+(d.data.daily_last?'up to '+d.data.daily_last:'<b style="color:#ffd54f">not loaded yet</b>')+(d.data.holidays_ok?'':' · holiday list unavailable (weekends only)')+'</span></div>';
- const tabs=[['overview','Overview',null],['compare','Compare Core fills',null]].concat(d.accts.map(a=>[a.id,a.name,a]));
+  +swModeButton()+'<span class="swnote">Paper money only. Daily data: '+(d.data.daily_last?'up to '+d.data.daily_last:'<b style="color:#ffd54f">not loaded yet</b>')+(d.data.holidays_ok?'':' · holiday list unavailable (weekends only)')+'</span></div>';
+ const tabs=[['overview','Overview',null],['compare','Compare Core fills',null],['execution','Execution account',null]].concat(d.accts.map(a=>[a.id,a.name,a]));
  $('swTabs').innerHTML=tabs.map(([k,n,a])=>'<button class="'+(swSub===k?'act':'')+'" onclick="swGo(\''+k+'\')">'+(a?'<span class="dot" style="background:'+SWC[k]+'"></span>':'')+swEsc(n)+(a?' <span class="pill '+swC(a.ret)+'">'+swPct(a.ret)+'</span>':'')+'</button>').join('');
  const a=d.accts.find(x=>x.id===swSub);
- const body=swSub==='compare'?swCompare(d.strict_comparison):a?swAcct(d,a):swOverview(d);
+ const body=swSub==='compare'?swCompare(d.strict_comparison):swSub==='execution'?swExecutionAccount(d.execution_account):a?swAcct(d,a):swOverview(d);
  if(typeof keepView==='function')keepView($('swBox'),body);else $('swBox').innerHTML=body;}
+
+function swRenderCapital(d){
+ if(!d.ready){$('swBox').innerHTML='<p class="swnote">High Capital is starting…</p>';return;}
+ $('swHead').innerHTML='<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><h3>Swing Lab</h3>'
+  +swModeButton()+'<span class="swnote">'+(d.enabled?'Paper books running':'New signals paused')+'</span></div>';
+ const selectors='<label>Starting capital <select id="swCapital" onchange="swCapital=+this.value;swLoad()">'+d.choices.map(c=>'<option value="'+c+'"'+(c===swCapital?' selected':'')+'>₹'+c+' crore</option>').join('')+'</select></label> '
+  +'<label>Strategy book <select id="swCapitalBook" onchange="swCapitalBook=this.value;swLoad()">'+d.books.map(b=>'<option value="'+swEsc(b.id)+'"'+(b.id===swCapitalBook?' selected':'')+'>'+swEsc(b.name)+'</option>').join('')+'</select></label>';
+ // Keep the active selector in place while the background poll refreshes the numbers.
+ if(!$('swCapital')||$('swCapital').value!==String(swCapital)||$('swCapitalBook').value!==swCapitalBook)
+  $('swTabs').innerHTML=selectors;
+ const b=d.books.find(b=>b.id===swCapitalBook);
+ const rows=d.books.map(x=>'<tr><td>'+swEsc(x.name)+'</td><td>'+swInr(x.equity)+'</td><td>'+swPct(x.ret)+'</td><td>'+x.open+'</td><td>'+x.filled+'</td><td>'+x.partial+'</td><td>'+x.missed+'</td></tr>').join('');
+ let body='<p class="swnote">All books run on the same signals and each sees its own copy of displayed liquidity. A stale quote can wait '+(d.quote_wait_ms/1000)+' seconds. Orders use a '+(d.limit_bps/100)+'% price limit from the first usable bid or ask. Unfilled exit quantity can retry on fresh depth until the order deadline. Charges and margin are estimates. Idle cash earns no new interest.</p>'
+  +'<div class="swbox tw"><table><thead><tr><th>Strategy</th><th>Equity</th><th>Return</th><th>Open</th><th>Full entries</th><th>Partial entries</th><th>Missed</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+ if(b){
+  body+='<div class="swbox"><h4>'+swEsc(b.name)+' · ₹'+d.capital+' crore</h4><p>Free cash '+swInr(b.free_cash)
+   +' · Realized P&amp;L '+swSgn(b.realized)+' · Fees '+swInr(b.fees)+' · Cash interest '+swInr(b.interest)+' · Drawdown '+swPct(b.maxdd)
+   +' · Delayed exits '+b.delayed+'</p><p class="swnote">Quote timeouts '+b.stale_failures+' · Stale marks '+b.stale+' · Restart gaps '+b.restart_gaps+' · Audit write failures '+b.audit_failures
+   +(b.last_issue?' · Latest issue: '+swEsc(b.last_issue):'')+'</p>';
+  body+=(b.positions||[]).map(p=>'<div class="pos"><b>'+swEsc(p.rule)+' · '+swEsc(p.label)+'</b><p>'+swEsc(p.phase)
+   +' · Requested '+((p.desired||p.target)/p.lot)+' lots · Admitted '+(p.target/p.lot)+' lots</p><p>'
+   +p.legs.map(l=>swEsc(l.strike)+' '+(l.qty/p.lot)+' lots @ '+swInr(l.avg)).join(' · ')
+   +(p.exit_reason?' · '+swEsc(p.exit_reason):'')+'</p></div>').join('')||'<p class="swnote">No open positions.</p>';
+  body+='<h4>Recent closed positions</h4>'+(b.trades||[]).map(t=>'<p>'+swEsc(t.exit)+' · '+swEsc(t.label)+' · '+swSgn(t.net)+' · '+swEsc(t.reason)+'</p>').join('')+'</div>';
+ }
+ body+='<p><a class="btn" href="/api/swing/capital-orders.csv" download>Download capital orders</a> '
+  +'<a class="btn" href="/api/swing/capital-equity.csv" download>Download daily equity</a> '
+  +'<a class="btn" href="/api/swing/execution-windows.jsonl" download>Download trade quote windows</a></p>'
+  +'<p class="swnote">Live capture: '+d.audit.tracked_contracts+' contracts · '+(d.audit.capture_windows||0)
+  +' saved windows · '+d.audit.capacity_skips+' capacity skips · '+d.audit.failed_reports+' write failures this session.</p>';
+ if(typeof keepView==='function')keepView($('swBox'),body);else $('swBox').innerHTML=body;
+}
 
 async function swStartCompare(){
  try{
@@ -81,6 +133,40 @@ async function swStartCompare(){
   if(!r.ok||result.ok===false){alert(result.error||result.msg||'Could not start comparison');return;}
   swLoad();
  }catch(e){alert('Could not start comparison');}
+}
+let swExecutionDelay=250;
+async function swStartExecution(){
+ try{
+  const r=await post('/api/swing/cmd',{cmd:'start_execution_account',delay_ms:swExecutionDelay});
+  const result=await r.json();
+  if(!r.ok||result.ok===false){alert(result.error||'Could not start Execution account');return;}
+  swLoad();
+ }catch(e){alert('Could not start Execution account');}
+}
+async function swCloseExecution(id){
+ try{
+  const r=await post('/api/swing/cmd',{cmd:'execution_close',id});const result=await r.json();
+  if(!r.ok||result.ok===false){alert(result.error||'Could not request simulated exit');return;}
+  swLoad();
+ }catch(e){alert('Could not request simulated exit');}
+}
+function swExecutionAccount(a){
+ if(a===undefined)return '<div class="swbox">Loading Execution account…</div>';
+ if(!a)return '<div class="swbox"><h4>Execution account · Core</h4><p>Compare normal Core with an independent account that uses delayed, depth-based simulated fills. It sizes future entries from its own balance and manages its own positions and exits.</p><p>Start when Core has no open positions. Both accounts begin at Core’s current cash balance; earlier trades are not reconstructed.</p><p><label>Simulated delay per leg <select onchange="swExecutionDelay=+this.value">'+[50,100,250,500].map(x=>'<option value="'+x+'"'+(x===swExecutionDelay?' selected':'')+'>'+x+' ms</option>').join('')+'</select></label> <button onclick="swStartExecution()">Start Execution account</button></p><p class="swnote">The delay stays fixed after starting. Paper money only; no broker orders are sent.</p></div>';
+ const row=(name,m)=>'<tr><td>'+name+'</td><td>'+swInr(m.equity)+'</td><td>'+swPct(m.ret,2)+'</td><td>'+swPct(m.cagr,2)+'</td><td>'+swPct(m.maxdd,2)+'</td><td>'+m.trades+'</td><td>'+swInr(m.fees)+'</td></tr>';
+ let h='<div class="swbox"><h4>Core · execution-adjusted account</h4><p class="swnote">Started '+swEsc(a.since)+' · '+swInr(a.start)+' each · '+a.delay_ms+' ms simulated delay per leg · latest 252 daily marks plus current value. CAGR appears after one year.</p>'
+  +swChart([{name:'Paper Core',color:'#9ccc65',pts:a.original,base:a.start},{name:'Execution',color:'#ffb74d',pts:a.simulated,base:a.start}],270)
+  +'<div class="tw"><table><tr><th>Account</th><th>Equity</th><th>Return</th><th>CAGR</th><th>Max drawdown</th><th>Closed trades</th><th>Fees</th></tr>'+row('Paper Core',a.baseline)+row('Execution Core',a.execution)+'</table></div>'
+  +'<p><b>Equity difference: '+swSgn(a.execution.equity-a.baseline.equity)+'</b></p><p class="swnote">Execution cash '+swInr(a.cash)+' · available after estimated collateral '+swInr(a.free_cash)+' · realized P&amp;L after fees '+swSgn(a.realized)+' · interest '+swInr(a.interest)+' · win rate '+swPct(a.win_rate)+' · profit factor '+(a.profit_factor==null?'—':a.profit_factor)+'</p>'
+  +'<p class="swnote">Full entries '+a.filled_entries+' · partial entries '+a.partial_entries+' · missed entries '+a.missed_entries+' · delayed exits '+a.delayed_exits+' · missing/stale data attempts '+a.data_failures+' · restart interruptions '+a.restart_gaps+'.</p>';
+ if(a.stale_marks)h+='<p class="dn"><b>'+a.stale_marks+' open leg(s) lack a fresh valuation.</b> Equity carries their last available mark; the graph and drawdown may miss movements during that gap.</p>';
+ if(a.data_failures)h+='<p class="swnote">Some attempts lacked sufficient received market data. Their execution is unknown; an entry skipped for missing data is not proof that a real order would have missed.</p>';
+ if(a.audit_failures)h+='<p class="dn">Order audit write failures: '+a.audit_failures+'. The saved account may contain executions missing from the CSV.</p>';
+ if(a.last_issue)h+='<p class="swnote">Last execution issue: '+swEsc(a.last_issue)+'</p>';
+ h+='<details><summary>How this account executes</summary><p class="swnote">Uses received streamed books only, at the simulated arrival time, with a maximum quote age of 500 ms. Walks available depth in whole lots, buys protection first and reduces the next leg when the first fills partially. Unmatched entry quantities are scheduled for unwind after two seconds; any unfilled exposure remains in the account. Partial exits remain open and retry, without reusing already consumed depth from the same received book. Normal paper fallbacks remain unchanged; this account never treats a fallback estimate as an executed fill.</p><p class="swnote">Uses the existing Core sizing rules and its own available funds. Margin and charges remain estimates; expiry-specific charges and exchange queue competition are not modeled. Independent positions can require keeping selected contracts subscribed longer on the existing feed.</p></details><p><a class="btn" href="/api/swing/execution-account.csv" download>Download simulated order audit</a></p></div>';
+ h+='<div class="swbox" style="margin-top:12px"><h4>Execution positions</h4>'+(a.positions.length?'<div class="tw"><table><tr><th>Position</th><th>Phase</th><th>Target units</th><th>Held units by leg</th><th>Exit</th></tr>'+a.positions.map(p=>'<tr><td>'+swEsc(p.id+' · '+p.rule+' · '+p.label)+'</td><td>'+swEsc(p.phase)+'</td><td>'+p.target+'</td><td>'+p.quantities.join(' / ')+'</td><td>'+swEsc(p.exit_reason)+' <button onclick="swCloseExecution(\''+swEsc(p.id)+'\')">Close simulated position</button></td></tr>').join('')+'</table></div>':'<p class="swnote">No execution positions open.</p>')+'</div>';
+ h+='<div class="swbox" style="margin-top:12px"><h4>Execution closed trades</h4>'+(a.trades.length?'<div class="tw"><table><tr><th>Trade</th><th>Entry</th><th>Exit</th><th>Net P&amp;L</th><th>Fees</th><th>Reason</th></tr>'+a.trades.map(t=>'<tr><td>'+swEsc(t.id+' · '+t.rule)+'</td><td>'+swEsc(t.entry)+'</td><td>'+swEsc(t.exit)+'</td><td>'+swSgn(t.net)+'</td><td>'+swInr(t.fees)+'</td><td>'+swEsc(t.reason)+'</td></tr>').join('')+'</table></div>':'<p class="swnote">No completed execution trades yet.</p>')+'</div>';
+ return h;
 }
 let swExecutionLast='';
 async function swExecutionAudit(){

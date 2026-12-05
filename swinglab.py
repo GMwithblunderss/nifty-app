@@ -18,6 +18,7 @@ Hooks in nify_1.py: init(globals()), feed_keys(), register_routes(app), inject(h
 and every error is caught, so the main app carries on whatever happens here.
 """
 import os, json, csv, time, threading, queue, math, shutil
+from decimal import Decimal, ROUND_HALF_UP
 from collections import deque
 import bisect
 from datetime import datetime, timedelta, timezone, date
@@ -70,6 +71,20 @@ ACCT_SIZE = {"target8": dict(swing_frac=0.15, swing_max=0.225, acd_frac=0.15, ac
              "p12ac": dict(swing_frac=0.20, swing_max=0.30, acd_per_lot=100000.0),
              "combo": dict(swing_frac=0.20, swing_max=0.30, acd_per_lot=100000.0)}
 Q_PER_LOT = 100000.0      # Q put spread: 1 lot per Rs 1 lakh of account, the full possible loss set aside
+HIGH_CAPITAL = (1, 5, 10, 20, 100)     # crore rupees per strategy book
+CAPITAL_DELAY_MS = 250
+CAPITAL_LIMIT_BPS = 100                # one percent from the first usable touch per IOC
+CAPITAL_SLICE_NS = 125_000_000
+CAPITAL_PARENT_NS = 12_000_000_000
+NIFTY_FREEZE_DEFAULT = 1800           # NSE/FAOP/77683, effective 2026-12-01
+
+
+def _exchange_event(**fields):
+    try:
+        g("record_exchange_event", lambda _event: None)(fields)
+    except Exception:
+        # The blotter observes results and can never block the trading simulator.
+        pass
 ANAME = {a: n for a, n, _ in ACCTS}
 STRICT = "core_strict"
 STRICT_HISTORY = 252
@@ -114,11 +129,13 @@ FILL_QUOTE_COLS = ("t_ist", "intent", "model", "rule", "stage", "target_seconds"
 
 class ExecutionReplay:
     DELAYS_MS = (50, 100, 250, 500)
-    WINDOW_NS = 2_000_000_000
+    WINDOW_NS = 5_000_000_000
+    WAIT_NS = 2_000_000_000
     MAX_AGE_NS = 500_000_000
-    MAX_KEYS = 32
-    MAX_TICKS = 128
-    MAX_PENDING = 32
+    MAX_KEYS = 128
+    MAX_TICKS = 512
+    MAX_WINDOW_UPDATES = 2048
+    MAX_PENDING = 128
     COLUMNS = ("time_ist", "intent", "model", "rule", "stage", "accounts", "units",
                "delay_ms", "status", "paper_cash_cost", "replay_cash_cost", "extra_cost_inr",
                "residuals", "unwind_cash_cost", "missed_cost_at_2s_inr", "legs",
@@ -133,6 +150,10 @@ class ExecutionReplay:
         self.wake = threading.Event()
         self.books = {}
         self.pending = []
+        self.windows = {}
+        self.capture_refs = {}
+        self.tracked_since = {}
+        self.dropped_through = {}
         self.worker = None
         self.metrics = dict(completed_fills=0, replay_rows=0, audit_bytes=0,
                             capacity_skips=0, failed_reports=0, processing_ms=0.0)
@@ -151,7 +172,7 @@ class ExecutionReplay:
             rows = levels if levels is not None else quote.get("audit_depth")
             if rows is not None:
                 pairs = [(cls.number(row.get(side + "P")), cls.number(row.get(side + "Q")))
-                         for row in rows[:5]]
+                         for row in rows[:30]]
             else:
                 pairs = [(cls.number(quote.get(side)), cls.number(quote.get(side + "q")))]
             return tuple((price, qty) for price, qty in pairs if price and price > 0 and qty and qty > 0)
@@ -161,31 +182,110 @@ class ExecutionReplay:
         else:
             received = quote.get("quote_received_t")
         known_at = mono - int(max(0, epoch - received) * 1e9) if received is not None else None
-        return dict(ns=mono, known_at=known_at, source=source,
-                    received_epoch=received, feed_tick_ms=quote.get("feed_tick_ms"),
+        feed_ms = cls.number(quote.get("feed_tick_ms"))
+        transport_ms = received*1000-feed_ms if received is not None and feed_ms and feed_ms > 1e12 else None
+        clock_skew = transport_ms is not None and transport_ms < -1000
+        # Delayed websocket packets cannot become fresh merely by arriving at the app.
+        if known_at is not None and transport_ms is not None and transport_ms > 0:
+            known_at -= int(transport_ms*1e6)
+        return dict(ns=mono, known_at=known_at, source=source, transport_ms=transport_ms, clock_skew=clock_skew,
+                    received_epoch=received, feed_tick_ms=feed_ms,
                     request_t=quote.get("request_t"), bid=cls.number(quote.get("bid")),
                     ask=cls.number(quote.get("ask")), bids=depth("bid"), asks=depth("ask"))
 
     def track(self, keys):
         keys = list(dict.fromkeys(keys))
         with self.lock:
-            required = {leg["key"] for job in self.pending for leg in job["legs"]}
+            required = {leg["key"] for job in (*self.pending, *self.windows.values()) for leg in job["legs"]}
             keep = required | set(keys)
             for key in list(self.books):
                 if key not in keep:
                     del self.books[key]
+                    self.tracked_since.pop(key, None)
+                    self.dropped_through.pop(key, None)
             for key in keys:
-                if key not in self.books and len(self.books) < self.MAX_KEYS:
-                    self.books[key] = deque(maxlen=self.MAX_TICKS)
+                self._track(key)
+
+    def _track(self, key):
+        if key not in self.books and len(self.books) < self.MAX_KEYS:
+            self.books[key] = deque(maxlen=self.MAX_TICKS)
+            self.tracked_since[key] = self.clock()
+
+    def capture(self, ref, stage, rule, legs, selected_epoch):
+        now = self.clock()
+        start = now - int(max(0, time.time() - selected_epoch) * 1e9)
+        with self.lock:
+            if ref in self.windows:
+                return ref
+            if len(self.windows) >= self.MAX_PENDING:
+                self.metrics["capacity_skips"] += 1
+                return None
+            for leg in legs:
+                self._track(leg["key"])
+            keys = dict.fromkeys(l["key"] for l in legs)
+            left = start-self.WINDOW_NS
+            samples, pre_complete = {}, {}
+            for key in keys:
+                history = list(self.books.get(key, ()))
+                prior = self.asof(history, left)
+                samples[key] = [q for q in history if left <= q["ns"] <= start+self.WINDOW_NS]
+                if prior is not None and prior["ns"] < left:
+                    samples[key].insert(0, prior)
+                since = self.tracked_since.get(key)
+                pre_complete[key] = (since is not None and since <= left and prior is not None
+                                     and self.dropped_through.get(key, -1) < left)
+                self.capture_refs.setdefault(key, set()).add(ref)
+            self.windows[ref] = dict(ref=ref, stage=stage, rule=rule, registered=now,
+                legs=[{k: l.get(k) for k in ("key", "side", "type", "typ", "expiry", "strike")} for l in legs],
+                epoch=selected_epoch, start=start, end=start+self.WINDOW_NS,
+                tracked_since={key: self.tracked_since.get(key) for key in keys},
+                samples=samples, pre_complete=pre_complete, overflow=set())
+        self.wake.set()
+        return ref
+
+    def pending_keys(self):
+        with self.lock:
+            return list(dict.fromkeys(l["key"] for job in (*self.pending, *self.windows.values()) for l in job["legs"]))
+
+    def extend_capture(self, ref, until):
+        with self.lock:
+            window = self.windows.get(ref)
+            if window is not None:
+                window["end"] = max(window["end"], min(until, window["start"]+CAPITAL_PARENT_NS+self.WINDOW_NS))
 
     def quote(self, key, quote, levels=None):
         # This callback never performs file I/O or execution replay on the feed thread.
         with self.lock:
-            if key not in self.books:
+            if key not in self.books or quote.get("quote_source") != "websocket":
                 return
             received = quote.get("book_t") or time.time()
-            snapshot = self.snapshot(quote, received, self.clock(), levels)
-            self.books[key].append(snapshot)
+            snapshot = self.snapshot(quote, received, quote.get("book_mono_ns") or self.clock(), levels)
+            ring = self.books[key]
+            if ring and snapshot["ns"] < ring[-1]["ns"]:
+                return
+            if ring and snapshot["feed_tick_ms"] and ring[-1]["feed_tick_ms"]:
+                previous = ring[-1]
+                if snapshot["feed_tick_ms"] < previous["feed_tick_ms"]:
+                    self.metrics["out_of_order_quotes"] = self.metrics.get("out_of_order_quotes", 0) + 1
+                    return
+                if snapshot["feed_tick_ms"] == previous["feed_tick_ms"]:
+                    if (snapshot["bids"], snapshot["asks"]) == (previous["bids"], previous["asks"]):
+                        return
+            if len(ring) == self.MAX_TICKS:
+                self.dropped_through[key] = ring[0]["ns"]
+            ring.append(snapshot)
+            for ref in self.capture_refs.get(key, ()):
+                window = self.windows[ref]
+                if snapshot["ns"] > window["end"]:
+                    continue
+                samples = window["samples"][key]
+                if len(samples) < self.MAX_WINDOW_UPDATES:
+                    samples.append(snapshot)
+                else:
+                    window["overflow"].add(key)
+            cutoff = snapshot["ns"] - 2 * self.WINDOW_NS - 1_000_000_000
+            while len(ring) > 1 and ring[1]["ns"] < cutoff:
+                ring.popleft()
 
     def submit(self, intent, stage, quotes, prices, selected_epoch):
         if all(q.get("quote_source") == "settlement" for q in quotes):
@@ -193,6 +293,11 @@ class ExecutionReplay:
         now = self.clock()
         registration_ms = max(0, (time.time() - selected_epoch) * 1000)
         start = now - int(registration_ms * 1e6)
+        with self.lock:
+            window = self.windows.get(intent["id"]+"-"+stage)
+        if window:
+            start = window["start"]
+            registration_ms = max(0, (window["registered"]-start)/1e6)
         legs = [dict(key=leg["key"], side=leg["side"], strike=leg.get("strike"),
                      expiry=leg.get("expiry"), typ=leg.get("typ")) for leg in intent["legs"]]
         groups = {}
@@ -218,7 +323,7 @@ class ExecutionReplay:
                 self.metrics["capacity_skips"] += 1
                 return
             for key in missing:
-                self.books[key] = deque(maxlen=self.MAX_TICKS)
+                self._track(key)
             self.pending.append(job)
         self.wake.set()
 
@@ -231,11 +336,18 @@ class ExecutionReplay:
         quote = self.asof(sequence, at)
         result = dict(requested=quantity, filled=0, vwap=None, cash_cost=0.0,
                       quote_age_ms=None, source=None, status="no_quote", arrival_offset_ms=None)
+        if quantity <= 0:
+            result["status"] = "not_attempted"
+            return result
         if quote is None:
             return result
         result["source"] = quote["source"]
         result["quote_received_epoch"] = quote["received_epoch"]
         result["feed_tick_ms"] = quote["feed_tick_ms"]
+        result["transport_ms"] = quote.get("transport_ms")
+        if quote.get("clock_skew"):
+            result["status"] = "feed_clock_skew"
+            return result
         received = quote["known_at"]
         if received is None:
             result["status"] = "unknown_quote_age"
@@ -254,19 +366,43 @@ class ExecutionReplay:
             return result
         spent = 0.0
         remaining = quantity
+        executions = []
+        limited = False
         for price, available in levels:
             if limit is not None and (price > limit if action > 0 else price < limit):
+                limited = True
                 break
             fill = min(remaining, int(available))
+            if fill:
+                executions.append((price, fill))
             spent += price * fill
             remaining -= fill
             if remaining <= 0:
                 break
         filled = quantity - remaining
         result.update(filled=filled, vwap=round(spent / filled, 6) if filled else None,
-                      cash_cost=action * spent,
+                      cash_cost=action * spent, executions=executions,
+                      liquidity_reason=("price_limit" if limited else "displayed_depth") if remaining else None,
                       status="filled" if not remaining else "partial" if filled else "unfilled")
         return result
+
+    def next_execution(self, sequence, at, deadline, action, quantity, limit=None):
+        """Wait for a usable live quote; a usable but thin book is an IOC result."""
+        if quantity <= 0:
+            return dict(self.execute([], at, action, quantity, limit), wait_ms=0, executed_ns=at)
+        live = [q for q in sequence if q["source"] == "websocket"]
+        if at > deadline:
+            fill = self.execute([], at, action, quantity, limit)
+            return dict(fill, wait_ms=0, last_quote_status="arrival_after_deadline",
+                        status="no_fresh_quote_before_deadline", executed_ns=deadline)
+        candidates = [at] + list(dict.fromkeys(q["ns"] for q in live if at < q["ns"] <= deadline))
+        for when in candidates:
+            fill = self.execute(live, when, action, quantity, limit)
+            if fill["status"] in ("filled", "partial", "unfilled", "not_attempted"):
+                return dict(fill, wait_ms=round((when-at)/1e6, 3), executed_ns=when)
+        return dict(fill, wait_ms=round(max(0, deadline-at)/1e6, 3),
+                    last_quote_status=fill["status"], status="no_fresh_quote_before_deadline",
+                    executed_ns=deadline)
 
     def replay(self, job, captured, overflow, delay_ms, units, accounts, mode="visible_ioc"):
         action = [leg["side"] * (1 if job["stage"] == "entry" else -1) for leg in job["legs"]]
@@ -277,12 +413,13 @@ class ExecutionReplay:
         allowed = units
         for index in order:
             limit = job["prices"][index] if mode == "paper_price_limit_ioc" else None
-            fill = self.execute(captured[index], at, action[index], allowed, limit)
+            fill = self.next_execution(captured[index], at, min(at+self.WAIT_NS, job["end"]),
+                                       action[index], allowed, limit)
             fill.update(leg=index, action="buy" if action[index] > 0 else "sell",
                         arrival_offset_ms=round((at - job["start"]) / 1e6, 3))
             fills[index] = fill
             allowed = fill["filled"]
-            at += delay_ms * 1_000_000
+            at = fill["executed_ns"] + delay_ms * 1_000_000
         complete = min(fill["filled"] for fill in fills)
         residuals = [fill["filled"] - complete for fill in fills]
         paper_cost = sum(sign * price * units for sign, price in zip(action, job["prices"]))
@@ -302,7 +439,7 @@ class ExecutionReplay:
             missing = units - fill["filled"]
             if not missing:
                 continue
-            end_fill = self.execute(captured[i], job["end"], action[i], missing)
+            end_fill = self.execute(captured[i], job["start"] + self.WAIT_NS, action[i], missing)
             if end_fill["status"] != "filled":
                 missed_cost = None
                 break
@@ -311,11 +448,12 @@ class ExecutionReplay:
                         if job["start"] <= quote["ns"] <= job["end"]})
         gaps = [b-a for a, b in zip(times, times[1:])]
         status = "filled" if complete == units else "partial" if any(f["filled"] for f in fills) else "unfilled"
-        if overflow or job["registration_ms"] > delay_ms:
+        if overflow:
             status = "insufficient_capture"
             extra = None
         elif any(fill["requested"] and fill["status"] in
-                 ("no_quote", "unknown_quote_age", "stale_quote", "invalid_book", "missing_size")
+                 ("no_quote", "unknown_quote_age", "stale_quote", "invalid_book", "missing_size",
+                  "no_fresh_quote_before_deadline")
                  for fill in fills):
             status = "insufficient_market_data"
             extra = None
@@ -348,7 +486,35 @@ class ExecutionReplay:
     def drain(self, now=None):
         now = self.clock() if now is None else now
         done = []
+        captures = []
         with self.lock:
+            archived = {}
+            for ref, window in list(self.windows.items()):
+                if now < window["end"]:
+                    continue
+                start = window["start"]
+                left = start-self.WINDOW_NS
+                legs = []
+                for leg in window["legs"]:
+                    key = leg["key"]
+                    since = window["tracked_since"].get(key)
+                    samples = {q["ns"]: q for q in window["samples"][key]}
+                    # Include any quotes already queued at registration or preserved in the ring.
+                    samples.update({q["ns"]: q for q in self.books.get(key, ())
+                                    if left <= q["ns"] <= window["end"]})
+                    updates = [samples[ns] for ns in sorted(samples)]
+                    overflow = key in window["overflow"]
+                    archived.setdefault(ref, {})[key] = (updates, overflow)
+                    legs.append(dict(leg, tracked_from_offset_ms=(since-start)/1e6 if since is not None else None,
+                        five_second_buffer_available=window["pre_complete"][key],
+                        overflow=overflow, updates=updates))
+                for key in window["samples"]:
+                    refs = self.capture_refs[key]
+                    refs.discard(ref)
+                    if not refs: del self.capture_refs[key]
+                captures.append((start, dict(ref=ref, stage=window["stage"], rule=window["rule"],
+                                            decision_epoch=window["epoch"], legs=legs)))
+                del self.windows[ref]
             waiting = []
             for job in self.pending:
                 if now < job["end"]:
@@ -357,14 +523,31 @@ class ExecutionReplay:
                 captured = []
                 overflow = False
                 for leg, initial in zip(job["legs"], job["initial"]):
-                    history = list(self.books.get(leg["key"], ()))
-                    if len(history) == self.MAX_TICKS and history[0]["ns"] > job["start"]:
-                        overflow = True
+                    key = leg["key"]
+                    saved = archived.get(job["intent"]+"-"+job["stage"], {}).get(key)
+                    history, truncated = saved if saved is not None else (
+                        list(self.books.get(key, ())), self.dropped_through.get(key, -1) >= job["start"])
+                    overflow |= truncated
                     sequence = [initial] + [q for q in history if q["ns"] <= job["end"]]
                     sequence.sort(key=lambda q: q["ns"])
                     captured.append(sequence)
                 done.append((job, captured, overflow))
             self.pending = waiting
+        if captures:
+            try:
+                with open(_p("swing_execution_windows.log"), "a", encoding="utf-8") as fh:
+                    for start, row in captures:
+                        for leg in row["legs"]:
+                            leg["updates"] = [dict(q, offset_ms=round((q["ns"]-start)/1e6, 3))
+                                              for q in leg["updates"]]
+                        fh.write(json.dumps(row, separators=(",", ":"))+"\n")
+                        del row["legs"]  # the replay uses archived quotes, not this export payload
+                with self.lock:
+                    self.metrics["capture_windows"] = self.metrics.get("capture_windows", 0) + len(captures)
+            except Exception as exc:
+                with self.lock:
+                    self.metrics["failed_reports"] += len(captures)
+                _err("execution window export", exc)
         for job, captured, overflow in done:
             start = time.perf_counter()
             rows = []
@@ -397,11 +580,887 @@ class ExecutionReplay:
 
     def summary(self):
         with self.lock:
-            return dict(self.metrics, pending=len(self.pending), tracked_contracts=len(self.books),
+            return dict(self.metrics, pending=len(self.pending)+len(self.windows), tracked_contracts=len(self.books),
                         max_contracts=self.MAX_KEYS, max_quotes_per_contract=self.MAX_TICKS,
                         max_pending=self.MAX_PENDING)
 
 EXECUTION_AUDIT = None
+
+
+class ExecutionPortfolio:
+    """One independent paper wallet. All mutations run under the Swing state lock.
+
+    Uses the existing bounded received-book ring; no REST calls or tick files.
+    Quotes describe a hypothetical IOC, not an exchange-confirmed execution.
+    """
+    MAX_POSITIONS = 16
+    HISTORY = 252
+    ORDER_COLS = ("time_ist", "position", "rule", "stage", "instrument", "action",
+                  "requested", "filled", "price", "fee", "status", "quote_age_ms",
+                  "arrival_epoch", "delay_ms", "cash", "detail")
+    CAPITAL_COLS = ("time_ist", "capital_cr", "book", "position", "signal", "capture",
+                    "rule", "stage", "instrument", "expiry", "strike", "action", "lot_size",
+                    "requested", "filled", "remaining", "price", "fee", "status", "last_quote_status", "liquidity_reason",
+                    "arrival_epoch", "decision_epoch", "execution_epoch", "wait_ms", "quote_age_ms",
+                    "quote_received_epoch", "feed_tick_ms", "limit", "levels_filled", "cash",
+                    "free_cash", "leg_inventory", "realized", "detail")
+    EQUITY_COLS = ("day", "capital_cr", "book", "equity", "cash", "free_cash",
+                   "realized", "interest", "fees", "open_positions", "stale_marks")
+
+    def __init__(self, engine, book="core", capital=None):
+        self.engine = engine
+        self.book = book
+        self.capital = capital
+        self.account_id = f"{capital}:{book}" if capital is not None else None
+        self.wake = threading.Event()
+        self.subscriptions_dirty = False
+        self.consumed = {}
+        self.active_orders = False
+        self.dirty = False
+        self.sent_orders = deque()
+
+    def _persist(self):
+        if self.account_id:
+            self.dirty = True
+        else:
+            _save()
+
+    @property
+    def state(self):
+        if self.account_id:
+            return S["high_capital"][self.account_id]
+        return (S or {}).get("execution_account")
+
+    def new_account(self, cash, delay):
+        return dict(version=1, since=_ts(), start=cash, cash=cash,
+            delay_ms=delay, seq=0, positions={}, fees=0., realized=0., interest=0.,
+            n=0, wins=0, gw=0., gl=0., filled_entries=0, partial_entries=0,
+            missed_entries=0, delayed_exits=0, data_failures=0, audit_failures=0, restart_gaps=0,
+            last_issue="", last_int_day=str(_now().date()), history=[], trades=[],
+            peak=cash, maxdd=0., baseline_peak=cash, baseline_dd=0.,
+            baseline_fees=S["accts"]["core"]["fees"], baseline_n=S["accts"]["core"]["n"],
+            last_checkpoint=0.)
+
+    def start_account(self, delay):
+        if self.state: return True, ""
+        if delay not in self.engine.DELAYS_MS: return False, "Choose 50, 100, 250 or 500 ms"
+        if any("core" in it.get("pos", {}) for it in S["intents"].values()):
+            return False, "Start when Core has no open or closing positions"
+        cash = S["accts"]["core"]["cash"]
+        if cash <= 0: return False, "Core needs a positive balance"
+        S["execution_account"] = self.new_account(cash, delay)
+        _save()
+        self.wake.set()
+        return True, ""
+
+    def recover(self):
+        a = self.state
+        if not a: return
+        for p in list(a["positions"].values()):
+            p.pop("last_execution_ns", None)
+            for parent in p.pop("parent_orders", {}).values():
+                self._blotter(p, parent, "parent_cancelled", reason="simulator_restarted",
+                              quantity=parent["target"], filled=parent["filled"])
+            if p["phase"] != "open":
+                a["restart_gaps"] += 1
+                a["last_issue"] = "Restart interrupted a simulated order; no offline fills assumed"
+                if not any(l["qty"] for l in p["legs"]):
+                    a["missed_entries"] += 1
+                    del a["positions"][p["id"]]
+                else:
+                    p.update(phase="open", reserved=0., exit_reason="recover interrupted execution", retry_at=0.)
+        self.subscriptions_dirty = bool(a["positions"])
+
+    def keys(self):
+        return [leg["key"] for p in (self.state or {}).get("positions", {}).values()
+                for leg in p["legs"] if leg["qty"] or p["phase"] == "entry"]
+
+    def _margin(self, exclude_reservation=None):
+        total = 0.
+        for p in self.state["positions"].values():
+            if p["id"] != exclude_reservation: total += p.get("reserved", 0.)
+            shorts = sum(max(0, -l["qty"]) for l in p["legs"])
+            longs = sum(max(0, l["qty"]) for l in p["legs"])
+            if p["kind"] == "credit":
+                total += p["width"] * shorts
+            else:
+                total += CFG["short_margin"] * shorts / p["lot"]
+            # Conservatively flag/reserve extra for an exposed short. This is
+            # an approximation, not a broker/SPAN margin calculation.
+            total += max(0, shorts-longs) * p["spot_in"] * .2
+        return total
+
+    def valuation(self, update_marks=False):
+        a = self.state
+        value, stale = a["cash"], 0
+        for p in a["positions"].values():
+            for leg in p["legs"]:
+                if not leg["qty"]: continue
+                q = _quote(leg["key"])
+                age = time.time() - (q.get("book_t") or 0)
+                buying = leg["qty"] < 0
+                fresh = not _live_book_failure(q, buying) and 0 <= age <= .5
+                if fresh:
+                    mark = q["ask" if buying else "bid"]
+                    if update_marks: leg.update(mark=mark, mark_t=q["book_t"])
+                else:
+                    mark = leg.get("mark", leg["avg"])
+                    stale += 1
+                value += leg["qty"] * mark
+        return value, stale
+
+    @staticmethod
+    def _baseline():
+        # The original book helper excludes QUEUED/CLOSING collateral. Keep it
+        # here until the original exit actually books, avoiding a false dip.
+        return S["accts"]["core"]["cash"] + sum(
+            it["pos"]["core"]["blocked"] for it in S["intents"].values()
+            if "core" in it.get("pos", {}) and it["status"] in ("OPEN", "QUEUED", "CLOSING")
+        ) + _unreal("core")
+
+    def signal(self, kind, rule, struct, legs, spot, label, exit_due, extra, signal=None, observed=None):
+        a = self.state
+        if not a: return
+        # The signal is independent of whether the normal account can afford it.
+        if len(a["positions"]) >= self.MAX_POSITIONS:
+            self._missed_signal(rule, signal, observed, "position_limit")
+            return
+        lot = int(g("LOT", 65) or 65)
+        if self.account_id:
+            specs = [g("option_order_spec", lambda _key: {})(leg["key"]) for leg in legs]
+            lots = {spec.get("lot_size") or lot for spec in specs}
+            if len(lots) != 1:
+                self._missed_signal(rule, signal, observed, "incompatible_leg_lot_sizes")
+                return
+            lot = lots.pop()
+        px = [l["px"] for l in legs]  # signal-time sizing references; never execution prices
+        net = sum(l["side"] * price for l, price in zip(legs, px))
+        eq, _ = self.valuation()
+        free = max(0, a["cash"] - self._margin())
+        width = (extra or {}).get("width", 0.)
+        if kind == "credit":
+            per_lot = width * lot if self.account_id else (width + net) * lot
+            lots = max(1, int(eq // Q_PER_LOT)) if eq > 0 else 0
+        elif kind == "swing":
+            size = ACCT_SIZE.get(self.book, {})
+            premium = net * lot
+            if premium <= 0: lots = 0
+            else: lots = max(int(eq * size.get("swing_frac", CFG["size_frac"]) // premium),
+                             1 if premium <= size.get("swing_max", CFG["size_max_frac"]) * eq else 0)
+            per_lot = net * lot + CFG["short_margin"]
+        else:
+            size = ACCT_SIZE.get(self.book, {})
+            per_lot = net * lot
+            lots = (max(int(eq * size["acd_frac"] // per_lot),
+                        int(per_lot <= size["acd_max"] * eq)) if "acd_frac" in size
+                    else max(1, int(eq // size.get("acd_per_lot", CFG["acd_per_lot"])))) if per_lot > 0 else 0
+        fee1 = sum(self._order_fee("B" if l["side"] > 0 else "S", price, lot)
+                   for l, price in zip(legs, px))
+        # Protection is bought first: both the temporary cash requirement and
+        # the eventual spread collateral must be affordable, including fees.
+        temporary = sum(price * lot for l, price in zip(legs, px) if l["side"] > 0)
+        if self.account_id:
+            collateral = (width*lot if kind == "credit" else CFG["short_margin"]
+                          if kind == "swing" and any(l["side"] < 0 for l in legs) else 0)
+            reserve = temporary * (1+CAPITAL_LIMIT_BPS/10000) + collateral + fee1
+        else:
+            reserve = max(per_lot, temporary) + fee1
+        desired = lots
+        lots = min(lots, int(free // reserve) if reserve > 0 else 0)
+        if not self.account_id:
+            lots = min(lots, 200)
+        if lots < 1:
+            self._missed_signal(rule, signal, observed, "insufficient_cash_or_invalid_price", desired*lot)
+            return
+        a["seq"] += 1
+        pid = f"{self.account_id or 'EXEC'}-{a['seq']}"
+        now, mono = time.time(), self.engine.clock()
+        delay = a["delay_ms"] / 1000
+        observed = observed if observed is not None else now
+        arrival = observed + delay
+        due = mono + int((arrival-now)*1e9)
+        p = dict(id=pid, kind=kind, rule=rule, struct=struct, label=label,
+            exit_due=exit_due, width=width, spot_in=spot,
+            stop_spot=(extra or {}).get("stop_spot", spot*(1-CFG["stop_pct"]/100)) if kind == "swing" else None,
+            legs=[dict(key=l["key"], side=l["side"], typ=l["typ"], expiry=l["expiry"],
+                       strike=l["strike"], qty=0, avg=0., mark=0.) for l in legs],
+            target=lots*lot, lot=lot, reserved=lots*reserve, phase="entry", order_index=0, started=observed,
+            due=due, due_epoch=arrival, entry_time=_ts(), desired=desired*lot,
+            signal=signal, capture=(signal+"-entry") if signal else None,
+            decision_epoch=observed, day_in=str(_now().date()),
+            rules=dict(extra or {}), signal_side=1 if legs[0]["typ"] == "CE" else -1,
+            entry_filled=[0 for l in legs], realized=0., fees=0., ever_filled=False,
+            exit_reason="", retry_at=0., delayed=False)
+        a["positions"][pid] = p
+        self.subscriptions_dirty = True
+        self.active_orders = True
+        # Capture before the simulated arrival, not after the normal fill log.
+        if self.account_id:
+            self._write_order(p, "decision", {}, 0, desired*lot,
+                dict(filled=0, status="cash_limited" if lots < desired else "accepted"), 0, arrival,
+                f"Admitted {lots} of {desired} lots; estimated reserve {p['reserved']:.2f}")
+            _exchange_event(event="desk_intent", order_id=pid, book=self.book, capital_cr=self.capital,
+                            signal=signal, rule=rule, stage="entry", quantity=desired*lot,
+                            admitted=lots*lot, decision_epoch=observed)
+        else:
+            self.engine.track(list(dict.fromkeys(feed_keys() + self.keys())))
+            self.wake.set()
+            self._persist()
+
+    def _missed_signal(self, rule, signal, observed, reason, requested=0):
+        self.state["missed_entries"] += 1
+        self.state["last_issue"] = reason
+        if self.account_id:
+            self._write_order(dict(id="", rule=rule, signal=signal, decision_epoch=observed,
+                capture=signal+"-entry" if signal else None, legs=[], lot=int(g("LOT", 65) or 65)),
+                "decision", {}, 0, requested, dict(filled=0, status=reason), 0, observed)
+            _exchange_event(event="desk_rejected", order_id=f"{signal or 'signal'}:{self.account_id}",
+                            book=self.book, capital_cr=self.capital, signal=signal, rule=rule,
+                            stage="entry", quantity=requested, reason=reason, decision_epoch=observed)
+        else:
+            _save()
+
+    def _write_order(self, p, stage, leg, action, requested, fill, fee, arrival, detail=""):
+        a = self.state
+        token = stage + ":" + leg.get("key", "")
+        failures = p.setdefault("last_failures", {})
+        # Repeated missing-book exit retries do not produce an endless CSV.
+        if not self.account_id and not fill["filled"] and failures.get(token) == fill["status"]: return
+        if fill["filled"]: failures.pop(token, None)
+        else: failures[token] = fill["status"]
+        row = dict(
+            time_ist=_ts(), position=p["id"], rule=p["rule"], stage=stage,
+            instrument=leg.get("key", ""), action={1: "buy", -1: "sell"}.get(action, ""),
+            requested=requested, filled=fill["filled"], price=fill.get("vwap"), fee=fee,
+            status=fill["status"], quote_age_ms=fill.get("quote_age_ms"),
+            arrival_epoch=arrival, delay_ms=a["delay_ms"], cash=round(a["cash"], 4),
+            detail=detail or p.get("exit_reason", ""))
+        try:
+            if self.account_id:
+                row.update(capital_cr=self.capital, book=self.book, signal=p.get("signal"),
+                    capture=p.get("capture"), expiry=leg.get("expiry"), strike=leg.get("strike"),
+                    lot_size=p["lot"], remaining=requested-fill["filled"],
+                    last_quote_status=fill.get("last_quote_status"), decision_epoch=p.get("decision_epoch"),
+                    liquidity_reason=fill.get("liquidity_reason"),
+                    execution_epoch=fill.get("execution_epoch"), wait_ms=fill.get("wait_ms"),
+                    quote_received_epoch=fill.get("quote_received_epoch"), feed_tick_ms=fill.get("feed_tick_ms"),
+                    limit=fill.get("limit"), levels_filled=json.dumps(fill.get("executions", [])),
+                    free_cash=round(a["cash"]-self._margin(), 4),
+                    leg_inventory=json.dumps({l["key"]: l["qty"] for l in p["legs"]}),
+                    realized=round(p.get("realized", 0.), 4))
+                _append(_p("swing_capital_orders.csv"), self.CAPITAL_COLS, row)
+            else:
+                _append(_p("swing_execution_account.csv"), self.ORDER_COLS, row)
+        except Exception as exc:
+            # Logging failure must not make the scheduler repeat an applied fill.
+            a["audit_failures"] += 1
+            a["last_issue"] = "Execution order audit write failed: " + str(exc)
+            _save()
+
+    def _apply(self, p, leg, action, quantity, price, fee):
+        a = self.state
+        old = leg["qty"]
+        delta = action * quantity
+        if old and old * delta < 0:
+            gross = min(abs(old), quantity) * (price-leg["avg"]) * (1 if old > 0 else -1)
+        else:
+            gross = 0.
+            leg["avg"] = (abs(old)*leg["avg"] + quantity*price) / (abs(old)+quantity)
+        leg["qty"] += delta
+        if bool(old) != bool(leg["qty"]): self.subscriptions_dirty = True
+        leg["mark"] = price
+        a["cash"] -= delta * price + fee
+        a["fees"] += fee; p["fees"] += fee
+        a["realized"] += gross-fee; p["realized"] += gross-fee
+        p["ever_filled"] = True
+        self._persist()
+
+    def _blotter(self, p, order, event, **extra):
+        fields = dict(order_id=order["id"], parent=order.get("parent"), book=self.book,
+                      capital_cr=self.capital, signal=p.get("signal"), rule=p["rule"],
+                      position=p["id"], capture=p.get("capture"), stage=order["stage"],
+                      instrument=order["instrument"], expiry=order.get("expiry"), strike=order.get("strike"),
+                      side=order["side"], quantity=order["target"], lot_size=p["lot"],
+                      decision_epoch=p.get("decision_epoch"), arrival_epoch=order.get("arrival_epoch"),
+                      limit=order.get("limit"), freeze=order.get("freeze"))
+        _exchange_event(event=event, **dict(fields, **extra))
+
+    def _rate_ready(self, now):
+        second = 1_000_000_000
+        while self.sent_orders and self.sent_orders[0] <= now-1800*second:
+            self.sent_orders.popleft()
+        return all(len(self.sent_orders) < count or self.sent_orders[-count] <= now-span*second
+                   for count, span in ((10, 1), (500, 60), (2000, 1800)))
+
+    def _execute(self, p, index, action, requested, at, arrival, stage):
+        if not self.account_id or requested <= 0:
+            return self._execute_one(p, index, action, requested, at, arrival, stage)
+        leg = p["legs"][index]
+        orders = p.setdefault("parent_orders", {})
+        key = f"{stage}:{index}"
+        parent = orders.get(key)
+        now = self.engine.clock()
+        if parent is None:
+            spec = g("option_order_spec", lambda _key: {})(leg["key"])
+            lot = p["lot"]
+            freeze = int(spec.get("freeze") or g("NIFTY_QUANTITY_FREEZE", NIFTY_FREEZE_DEFAULT))
+            slice_units = freeze//lot*lot
+            p["order_seq"] = p.get("order_seq", 0) + 1
+            parent = dict(id=f"{p['id']}/{p['order_seq']}", stage=stage, target=int(requested), filled=0,
+                          instrument=leg["key"], expiry=leg.get("expiry"), strike=leg.get("strike"),
+                          side="buy" if action > 0 else "sell", at=at, arrival_epoch=arrival, child_seq=0,
+                          deadline=at+CAPITAL_PARENT_NS, slice_units=slice_units, freeze=freeze,
+                          tick_size=spec.get("tick_size") or .05, limit=None)
+            if slice_units < lot or requested % lot:
+                self._blotter(p, parent, "rejected", reason="invalid_lot_or_exchange_freeze")
+                self._write_order(p, stage, leg, action, requested,
+                                  dict(filled=0, status="invalid_lot_or_exchange_freeze"), 0., arrival)
+                return 0
+            orders[key] = parent
+            self._blotter(p, parent, "parent_received", time_in_force="paced_limit_ioc", filled=0)
+            self.engine.extend_capture(p.get("capture"), parent["deadline"])
+            self._persist()
+        left = parent["target"]-parent["filled"]
+        if "child" not in parent:
+            if not g("market_open", lambda _nw: True)(_now()):
+                self._blotter(p, parent, "parent_cancelled", filled=parent["filled"], remaining=left,
+                              reason="session_closed")
+                del orders[key]
+                self._persist()
+                return parent["filled"]
+            if now >= parent["deadline"]:
+                reason = ("rate_limit_deadline" if parent.get("rate_wait") else
+                          "no_additional_executable_quote" if parent.get("wait_for_update") else "parent_deadline")
+                self._blotter(p, parent, "parent_cancelled", filled=parent["filled"], remaining=left,
+                              reason=reason)
+                del orders[key]
+                self._persist()
+                return parent["filled"]
+            if now < parent["at"]:
+                return None
+            if parent.get("wait_for_update"):
+                with self.engine.lock:
+                    history = self.engine.books.get(leg["key"])
+                    latest = history[-1] if history else None
+                if not latest or latest["ns"] <= parent["after_quote"]:
+                    return None
+                market = self.engine.execute([latest], now, action, p["lot"], parent["limit"])
+                if market["filled"] < p["lot"]:
+                    parent["after_quote"] = latest["ns"]
+                    return None
+                parent["wait_for_update"] = False
+            if not self._rate_ready(now):
+                parent["rate_wait"] = True
+                return None
+            parent["rate_wait"] = False
+            parent["child_seq"] += 1
+            parent["child"] = dict(id=f"{parent['id']}/{parent['child_seq']}", parent=parent["id"],
+                stage=stage, instrument=parent["instrument"], expiry=parent["expiry"], strike=parent["strike"],
+                side=parent["side"], target=min(left, parent["slice_units"]), freeze=parent["freeze"],
+                tick_size=parent["tick_size"],
+                at=now, arrival_epoch=time.time())
+            self.sent_orders.append(now)
+            self._blotter(p, parent["child"], "received", time_in_force="IOC", filled=0)
+            self._persist()
+        child = parent["child"]
+        filled = self._execute_one(p, index, action, child["target"], child["at"],
+                                   child["arrival_epoch"], stage, parent, child)
+        if filled is None:
+            return None
+        parent["filled"] += filled
+        del parent["child"]
+        left = parent["target"]-parent["filled"]
+        if left and filled == child["target"]:
+            parent["at"] = max(now, p.get("last_execution_ns", now))+CAPITAL_SLICE_NS
+            self._persist()
+            return None
+        if left and stage in ("exit", "entry_unwind") and child.get("result") not in ("margin_rejected", "insufficient_cash"):
+            parent.update(at=max(now, p.get("last_execution_ns", now))+CAPITAL_SLICE_NS,
+                          wait_for_update=True, after_quote=child.get("quote_ns", child["at"]))
+            self._persist()
+            return None
+        self._blotter(p, parent, "parent_cancelled" if left else "parent_filled",
+                      filled=parent["filled"], remaining=left,
+                      reason="child_left_remainder" if left else "")
+        del orders[key]
+        self._persist()
+        return parent["filled"]
+
+    def _execute_one(self, p, index, action, requested, at, arrival, stage, parent=None, child=None):
+        leg = p["legs"][index]
+        requested = int(requested)
+        with self.engine.lock:
+            history = list(self.engine.books.get(leg["key"], ()))
+        if not requested:
+            self._write_order(p, stage, leg, action, 0, dict(filled=0, status="not_attempted"), 0., arrival,
+                              "Previous leg did not fill or protection must stay in place")
+            return 0
+        now = self.engine.clock()
+        deadline = min(at+self.engine.WAIT_NS, parent["deadline"]) if parent else at+self.engine.WAIT_NS
+        # Never spend depth at a time earlier than this wallet already used it.
+        prior = p.get("last_execution_ns", at)
+        start = max(at, prior)
+        observed = self.engine.next_execution(history, start, min(now, deadline), action, requested)
+        if observed["status"] == "no_fresh_quote_before_deadline":
+            if now < deadline:
+                return None
+            self._write_order(p, stage, leg, action, requested, observed, 0., arrival)
+            if child:
+                child["result"] = "no_fresh_quote"
+                self._blotter(p, child, "expired", filled=0, remaining=requested,
+                              wait_ms=observed["wait_ms"], reason=observed["last_quote_status"])
+            self.state["last_issue"] = stage + ": no fresh quote before deadline"
+            self.state["data_failures"] += 1
+            return 0
+        when = observed["executed_ns"]
+        quote = self.engine.asof(history, when)
+        sequence = []
+        token = None
+        limit = None
+        if quote:
+            if child:
+                child["quote_ns"] = quote["ns"]
+            side = "asks" if action > 0 else "bids"
+            token = (leg["key"], action)
+            previous_ns, previous_sizes, previous_remaining = self.consumed.get(token, (-1, {}, {}))
+            if quote["ns"]-previous_ns > 10_000_000_000:
+                previous_sizes, previous_remaining = {}, {}
+            if quote["ns"] < previous_ns:
+                self._write_order(p, stage, leg, action, requested,
+                    dict(observed, filled=0, status="book_already_advanced"), 0., arrival)
+                if child:
+                    self._blotter(p, child, "cancelled", filled=0, remaining=requested,
+                                  reason="book_already_advanced")
+                return 0
+            sizes, remaining = {}, {}
+            levels = []
+            for price, size in sorted(quote[side], reverse=action < 0):
+                available = min(size, previous_remaining.get(price, 0) + max(0, size-previous_sizes.get(price, 0)))
+                sizes[price], remaining[price] = size, available
+                if available > 0: levels.append((price, available))
+            shadow = dict(quote); shadow[side] = tuple(levels)
+            sequence = [shadow]
+            self.consumed[token] = (quote["ns"], sizes, remaining)
+            if self.account_id:
+                touch = quote["ask" if action > 0 else "bid"]
+                if parent:
+                    if parent["limit"] is None:
+                        ticks = touch*(1+action*CAPITAL_LIMIT_BPS/10000)/parent["tick_size"]
+                        grid = math.floor(ticks+1e-9) if action > 0 else math.ceil(ticks-1e-9)
+                        parent["limit"] = round(grid*parent["tick_size"], 8)
+                    limit = parent["limit"]
+                    child["limit"] = limit
+                    side_name = "B" if action > 0 else "S"
+                    buy_cost = limit*requested if action > 0 else 0.
+                    margin = 0.
+                    if stage == "entry":
+                        if action < 0:
+                            margin_per_unit = p["width"] if p["kind"] == "credit" else CFG["short_margin"]/p["lot"]
+                            margin = margin_per_unit*requested
+                        available = self.state["cash"] - self._margin(exclude_reservation=p["id"])
+                    else:
+                        available = self.state["cash"] if action > 0 else float("inf")
+                    if buy_cost+margin+self._order_fee(side_name, limit, requested) > available:
+                        child["result"] = "margin_rejected"
+                        result = dict(filled=0, status="broker_margin_rejected", limit=limit,
+                                      quote_received_epoch=quote["received_epoch"], liquidity_reason="margin_limit")
+                        self._write_order(p, stage, leg, action, requested, result, 0., arrival)
+                        self._blotter(p, child, "rejected", filled=0, remaining=requested,
+                                      reason="estimated_margin", available=round(available, 2),
+                                      premium=round(buy_cost, 2), margin=round(margin, 2))
+                        return 0
+                    self._blotter(p, child, "accepted", quote_received_epoch=quote["received_epoch"],
+                                  quote_age_ms=observed.get("quote_age_ms"),
+                                  transport_ms=observed.get("transport_ms"), tick_size=child["tick_size"],
+                                  admitted_epoch=arrival+(when-at)/1e9)
+                else:
+                    limit = touch * (1+action*CAPITAL_LIMIT_BPS/10000)
+        fill = self.engine.execute(sequence, when, action, requested, limit)
+        if fill["status"] == "missing_size":
+            fill["status"] = "displayed_depth_exhausted"
+            fill["liquidity_reason"] = "already_consumed_in_this_book"
+        # NSE option orders use whole lots; displayed depth may show odd units.
+        lot = p["lot"]
+        rounded = int(fill["filled"] // lot) * lot
+        if rounded != fill["filled"]:
+            liquidity_reason = fill.get("liquidity_reason") or "whole_lots_only"
+            fill = self.engine.execute(sequence, when, action, rounded, limit) if rounded else dict(
+                fill, filled=0, cash_cost=0., vwap=None, executions=[], status="less_than_one_lot")
+            fill["liquidity_reason"] = liquidity_reason
+        if fill["filled"]:
+            fee = self._order_fee("B" if action > 0 else "S", fill["vwap"], fill["filled"])
+            if action > 0 and stage == "entry":
+                # Protect existing positions' approximate collateral too.
+                budget = max(0., self.state["cash"] - self._margin(exclude_reservation=p["id"]))
+                if fill["cash_cost"] + fee > budget:
+                    fill, fee = self._affordable_fill(fill, sequence, when, limit, lot, budget)
+                    fill["liquidity_reason"] = "cash_limit"
+            elif action > 0 and fill["cash_cost"] + fee > self.state["cash"]:
+                fill, fee = self._affordable_fill(fill, sequence, when, limit, lot, self.state["cash"])
+                fill["liquidity_reason"] = "cash_limit"
+        else: fee = 0.
+        fill["requested"] = requested
+        if fill["filled"]:
+            fill["status"] = "filled" if fill["filled"] == requested else "partial"
+            for price, quantity in fill["executions"]:
+                remaining[price] -= quantity
+            self._apply(p, leg, action, fill["filled"], fill["vwap"], fee)
+        elif fill["status"] == "filled": fill["status"] = "unfilled"
+        fill.update(limit=limit, wait_ms=round((when-at)/1e6, 3), execution_epoch=arrival+(when-at)/1e9)
+        p["last_execution_ns"] = when
+        self._write_order(p, stage, leg, action, requested, fill, fee, arrival,
+                          f"Child {child['id']}" if child else "")
+        if child:
+            child["result"] = fill["status"]
+            if fill["filled"]:
+                self._blotter(p, child, "fill", filled=fill["filled"], remaining=requested-fill["filled"],
+                              price=fill["vwap"], levels=fill["executions"], fees=fee,
+                              quote_age_ms=fill.get("quote_age_ms"), quote_received_epoch=fill.get("quote_received_epoch"),
+                              feed_tick_ms=fill.get("feed_tick_ms"), transport_ms=fill.get("transport_ms"),
+                              tick_size=child["tick_size"], simulated_fill_epoch=fill["execution_epoch"])
+            if fill["filled"] < requested:
+                reason = fill.get("liquidity_reason") or fill["status"]
+                event = "rejected" if fill["status"] == "insufficient_cash" else "cancelled"
+                self._blotter(p, child, event, filled=fill["filled"], remaining=requested-fill["filled"], reason=reason)
+        if not fill["filled"] and requested:
+            self.state["last_issue"] = stage + ": " + fill["status"]
+            if fill["status"] in ("no_quote", "stale_quote", "unknown_quote_age", "invalid_book", "missing_size"):
+                self.state["data_failures"] += 1
+        return fill["filled"]
+
+    def _order_fee(self, side, price, quantity):
+        calc = g("paper_option_charges") if self.account_id else None
+        return calc(side, price, quantity, _now().date()) if calc else _fees([(side, price, quantity)])
+
+    def _affordable_fill(self, fill, sequence, at, limit, lot, budget):
+        low, high = 1, fill["filled"] // lot
+        best = dict(fill, filled=0, cash_cost=0., vwap=None, executions=[], status="insufficient_cash")
+        fee = 0.
+        while low <= high:
+            middle = (low+high)//2
+            candidate = self.engine.execute(sequence, at, 1, middle*lot, limit)
+            cost = self._order_fee("B", candidate["vwap"], candidate["filled"])
+            if candidate["cash_cost"] + cost <= budget:
+                best, fee = candidate, cost
+                low = middle+1
+            else:
+                high = middle-1
+        return best, fee
+
+    def _finish(self, p, reason):
+        a = self.state
+        if p["ever_filled"]:
+            net = p["realized"]
+            a["n"] += 1; a["wins"] += int(net > 0)
+            a["gw"] += max(net, 0); a["gl"] += max(-net, 0)
+            a["trades"] = (a["trades"] + [dict(id=p["id"], rule=p["rule"], label=p["label"],
+                entry=p["entry_time"], exit=_ts(), net=round(net, 2), fees=round(p["fees"], 2), reason=reason)])[-50:]
+        if self.account_id:
+            self._write_order(p, "position_done", {}, 0, 0,
+                dict(filled=0, status="closed" if p["ever_filled"] else "cancelled"),
+                p["fees"], None, reason)
+        del a["positions"][p["id"]]
+        self.subscriptions_dirty = True
+        self._persist()
+
+    def _entry_done(self, p):
+        a = self.state
+        p["reserved"] = 0.
+        counts = p["entry_filled"]
+        if min(counts) == p["target"]: a["filled_entries"] += 1
+        elif any(counts): a["partial_entries"] += 1
+        else:
+            a["missed_entries"] += 1; self._finish(p, "entry not executed"); return
+        balanced = min(counts)
+        if self.account_id:
+            self._write_order(p, "entry_done", {}, 0, p["target"],
+                dict(filled=balanced, status="filled" if balanced == p["target"] else "partial",
+                     liquidity_reason="unmatched_legs" if balanced < max(counts) else None),
+                p["fees"], None)
+        if any(abs(l["qty"]) > balanced for l in p["legs"]):
+            p.update(phase="entry_unwind", balanced=balanced,
+                due=self.engine.clock()+int(max(0, p["started"]+2-time.time())*1e9),
+                due_epoch=max(time.time(), p["started"]+2))
+        else: p["phase"] = "open"
+        self._persist()
+
+    def _close_reason(self, p, nw, spot):
+        if p["exit_reason"]: return p["exit_reason"]
+        day, hm = str(nw.date()), nw.strftime("%H:%M")
+        if p["kind"] == "credit":
+            if day > p["exit_due"] or (day == p["exit_due"] and hm >= "15:15"): return "expiry exit"
+        elif p["kind"] == "swing":
+            if day >= p["exit_due"] and hm >= CFG["swing_from"]: return "planned exit at the open"
+            if spot and p.get("stop_spot") and spot <= p["stop_spot"]: return "2% spot stop"
+        elif p["kind"] == "overnight":
+            if day >= p["exit_due"] and hm >= "09:16": return "next-day open"
+        elif p["kind"] == "acd":
+            rules = p["rules"]
+            if day != p["day_in"] or hm >= "15:20": return "15:20 close"
+            if rules.get("exit_rule") == "HOLD60":
+                if nw.strftime("%H:%M:%S") >= rules["hold_until"]: return "60 minutes"
+            elif spot:
+                advance = (spot-rules["e_spot"])*p["signal_side"]
+                if advance <= rules["stop_lvl"]: return "spot trailing stop"
+                rules["best"] = max(rules["best"], advance)
+                rules["stop_lvl"] = max(rules["stop_lvl"], rules["best"]-rules["trail"])
+        return ""
+
+    def _settle(self, p, nw):
+        expiry = p["legs"][0]["expiry"]
+        if str(nw.date()) <= expiry: return False
+        official = None
+        if self.account_id:
+            official = next((r for r in _read(_p("nifty_settlement_prices.csv"))
+                             if r.get("expiry") == expiry and (_f(r.get("settlement")) or 0) > 0), None)
+        rows = [row for row in DATA["daily"] if row[0] == expiry]
+        spot = _f(official["settlement"] if official else rows[0][4] if rows else None)
+        if spot is None or not math.isfinite(spot) or spot <= 0:
+            return False
+        source = "settlement_file" if official else "nifty_daily_close_proxy"
+        for leg in p["legs"]:
+            if not leg["qty"]: continue
+            px = max(0, spot-leg["strike"]) if leg["typ"] == "CE" else max(0, leg["strike"]-spot)
+            qty, action = abs(leg["qty"]), -1 if leg["qty"] > 0 else 1
+            fee = 0.
+            if self.account_id and leg["qty"] > 0:
+                stt_rate = Decimal("0.0015" if expiry >= "2026-04-01" else "0.00125")
+                fee = float((Decimal(str(px))*qty*stt_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+            self._apply(p, leg, action, qty, px, fee)
+            self._write_order(p, "settlement", leg, action, qty,
+                dict(filled=qty, vwap=px, status=source), fee, time.time(),
+                f"Cash settlement at underlying {spot:.2f}; source {source}")
+            if self.account_id:
+                _exchange_event(event="settlement", order_id=f"{p['id']}/expiry/{leg['key']}",
+                    book=self.book, capital_cr=self.capital, signal=p.get("signal"), rule=p["rule"],
+                    stage="settlement", instrument=leg["key"], strike=leg["strike"], expiry=expiry,
+                    side="exercise" if action < 0 else "assignment", quantity=qty, filled=qty, price=px,
+                    fees=fee, settlement_source=source, underlying_settlement=spot, reason=source)
+        self._finish(p, "expiry settlement")
+        return True
+
+    def step(self):
+        a = self.state
+        if not a: return
+        now, mono, nw = time.time(), self.engine.clock(), _now()
+        spot = _spot()
+        for p in list(a["positions"].values()):
+            if self._settle(p, nw): continue
+            if str(nw.date()) > p["legs"][0]["expiry"]:
+                continue
+            if p["phase"] == "open":
+                reason = p["exit_reason"] or (self._close_reason(p, nw, spot) if S["enabled"] else "")
+                if reason and now >= p["retry_at"] and g("market_open", lambda _nw: True)(nw):
+                    capture = None
+                    if self.account_id:
+                        ref = f"{p['signal']}-exit-{int(now)}"
+                        capture = self.engine.capture(ref, "exit", p["rule"], p["legs"], now)
+                    p.update(exit_reason=reason, phase="exit", order_index=0,
+                             due=mono+a["delay_ms"]*1_000_000,
+                             due_epoch=now+a["delay_ms"]/1000, decision_epoch=now, capture=capture)
+                    self._persist()
+                continue
+            if mono < p["due"]: continue
+            if p["phase"] == "entry_unwind":
+                if not g("market_open", lambda _nw: True)(nw):
+                    p.update(phase="open", exit_reason="unwind interrupted outside market hours", retry_at=now+1)
+                    self._persist()
+                    continue
+                if self.account_id and p.get("unwind_due") != p["due"]:
+                    ref = f"{p['signal']}-unwind-{int(now)}"
+                    p.update(unwind_due=p["due"], decision_epoch=now,
+                             capture=self.engine.capture(ref, "entry_unwind", p["rule"], p["legs"], now))
+                waiting = False
+                for index, leg in enumerate(p["legs"]):
+                    excess = abs(leg["qty"])-p["balanced"]
+                    if excess > 0:
+                        if self._execute(p, index, -leg["side"], excess, p["due"], p["due_epoch"], "entry_unwind") is None:
+                            waiting = True
+                if waiting:
+                    continue
+                if all(abs(l["qty"]) == p["balanced"] for l in p["legs"]):
+                    if not p["balanced"]: self._finish(p, "unmatched entry unwound")
+                    else: p["phase"] = "open"
+                else:
+                    retry = 5 if self.account_id else 1
+                    p.update(due=mono+retry*1_000_000_000, due_epoch=now+retry)
+                self._persist(); continue
+            entry = p["phase"] == "entry"
+            order = sorted(range(len(p["legs"])), key=lambda i: -p["legs"][i]["side"]*(1 if entry else -1))
+            index = order[p["order_index"]]
+            leg = p["legs"][index]
+            action = leg["side"] if entry else -leg["side"]
+            requested = p["target"] if entry else abs(leg["qty"])
+            if entry and p["order_index"]: requested = p["entry_filled"][order[p["order_index"]-1]]
+            if not entry and action < 0:
+                # Keep enough long protection for any short still unfilled.
+                other_shorts = sum(max(0, -l["qty"]) for j, l in enumerate(p["legs"]) if j != index)
+                requested = max(0, requested-other_shorts)
+            filled = self._execute(p, index, action, requested, p["due"], p["due_epoch"], p["phase"])
+            if filled is None:
+                continue
+            if entry: p["entry_filled"][index] = filled
+            p["order_index"] += 1
+            if p["order_index"] < len(order):
+                delay = a["delay_ms"]*1_000_000
+                next_due = min(mono, max(p["due"], p.get("last_execution_ns", mono))) + delay
+                p["due_epoch"] += (next_due-p["due"])/1e9
+                p["due"] = next_due
+            elif entry: self._entry_done(p)
+            elif not any(l["qty"] for l in p["legs"]): self._finish(p, p["exit_reason"])
+            else:
+                if not p["delayed"]: a["delayed_exits"] += 1; p["delayed"] = True
+                p.update(phase="open", retry_at=now+(5 if self.account_id else 1))
+            self._persist()
+        # Marking/history runs at one second, rather than on every feed event.
+        if now-a.get("last_mark", 0) >= 1:
+            a["last_mark"] = now
+            self.consumed = {key: value for key, value in self.consumed.items()
+                             if value[0] >= mono-10_000_000_000}
+            today = str(nw.date())
+            days = (nw.date()-date.fromisoformat(a["last_int_day"])).days
+            if days > 0 and not self.account_id:
+                free = max(0, a["cash"]-self._margin())
+                interest = free*((1+CFG["liquid_rate"])**(days/365)-1)
+                a["cash"] += interest; a["interest"] += interest; a["last_int_day"] = today
+            eq, stale = self.valuation(True)
+            baseline = self._baseline() if not self.account_id else a["start"]
+            a["peak"] = max(a["peak"], eq)
+            a["maxdd"] = min(a["maxdd"], (eq/a["peak"]-1)*100)
+            a["baseline_peak"] = max(a["baseline_peak"], baseline)
+            a["baseline_dd"] = min(a["baseline_dd"], (baseline/a["baseline_peak"]-1)*100)
+            point = [_ts(nw), round(eq, 2), round(baseline, 2)]
+            if a["history"] and a["history"][-1][0][:10] == today: a["history"][-1] = point
+            else: a["history"] = (a["history"] + [point])[-self.HISTORY:]
+            if now-a["last_checkpoint"] >= 60:
+                a["last_checkpoint"] = now; self._persist()
+
+    def view(self):
+        a = self.state
+        if not a: return None
+        eq, stale = self.valuation()
+        baseline = self._baseline()
+        points = [[a["since"], a["start"], a["start"]]] + a["history"]
+        current = [_ts(), round(eq, 2), round(baseline, 2)]
+        if points[-1][0] == current[0]: points[-1] = current
+        else: points.append(current)
+        def metrics(value, fees, trades, dd):
+            days = max(0, (datetime.now(IST)-datetime.strptime(a["since"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)).total_seconds()/86400)
+            return dict(equity=round(value, 2), ret=round((value/a["start"]-1)*100, 2),
+                cagr=round(((value/a["start"])**(365.25/days)-1)*100, 2) if days >= 365 and value > 0 else None,
+                days=round(days, 2), fees=round(fees, 2), trades=trades, maxdd=round(dd, 2))
+        core = S["accts"]["core"]
+        return dict(since=a["since"], start=a["start"], delay_ms=a["delay_ms"],
+            baseline=metrics(baseline, core["fees"]-a["baseline_fees"], core["n"]-a["baseline_n"], a["baseline_dd"]),
+            execution=metrics(eq, a["fees"], a["n"], a["maxdd"]),
+            original=[[t, b] for t, e, b in points], simulated=[[t, e] for t, e, b in points],
+            cash=round(a["cash"], 2), free_cash=round(a["cash"]-self._margin(), 2),
+            realized=round(a["realized"], 2), interest=round(a["interest"], 2),
+            win_rate=round(100*a["wins"]/a["n"], 2) if a["n"] else None,
+            profit_factor=round(a["gw"]/a["gl"], 2) if a["gl"] else None,
+            filled_entries=a["filled_entries"], partial_entries=a["partial_entries"],
+            missed_entries=a["missed_entries"], delayed_exits=a["delayed_exits"],
+            data_failures=a["data_failures"], audit_failures=a["audit_failures"],
+            stale_marks=stale, restart_gaps=a["restart_gaps"], last_issue=a["last_issue"],
+            positions=[dict(id=p["id"], rule=p["rule"], label=p["label"], phase=p["phase"],
+                target=p["target"], quantities=[l["qty"] for l in p["legs"]], exit_reason=p["exit_reason"])
+                for p in a["positions"].values()], trades=list(reversed(a["trades"])))
+
+    def capital_view(self, detail=False):
+        a = self.state
+        equity, stale = self.valuation()
+        result = dict(start=a["start"], equity=round(equity, 2), ret=round((equity/a["start"]-1)*100, 2),
+                      cash=round(a["cash"], 2), free_cash=round(a["cash"]-self._margin(), 2),
+                      realized=round(a["realized"], 2), fees=round(a["fees"], 2),
+                      interest=round(a["interest"], 2), maxdd=round(a["maxdd"], 2),
+                      closed=a["n"], open=len(a["positions"]), filled=a["filled_entries"],
+                      partial=a["partial_entries"], missed=a["missed_entries"], delayed=a["delayed_exits"],
+                      stale=stale, stale_failures=a["data_failures"], audit_failures=a["audit_failures"],
+                      restart_gaps=a["restart_gaps"], last_issue=a["last_issue"])
+        if detail:
+            result.update(positions=[dict(id=p["id"], signal=p.get("signal"), rule=p["rule"], label=p["label"],
+                phase=p["phase"], target=p["target"], desired=p.get("desired"), lot=p["lot"],
+                legs=[{k: l[k] for k in ("key", "strike", "qty", "avg", "mark")} for l in p["legs"]],
+                exit_reason=p.get("exit_reason")) for p in a["positions"].values()],
+                trades=list(reversed(a["trades"])))
+        return result
+
+    def log_equity(self, day):
+        a = self.state
+        eq, stale = self.valuation()
+        _append(_p("swing_capital_equity.csv"), self.EQUITY_COLS, dict(day=day,
+            capital_cr=self.capital, book=self.book, equity=round(eq, 2), cash=round(a["cash"], 2),
+            free_cash=round(a["cash"]-self._margin(), 2), realized=round(a["realized"], 2),
+            interest=round(a["interest"], 2), fees=round(a["fees"], 2),
+            open_positions=len(a["positions"]), stale_marks=stale))
+
+    def start(self):
+        def work():
+            while True:
+                self.wake.wait(.05 if self.active_orders else 1.); self.wake.clear()
+                try:
+                    if self.subscriptions_dirty:
+                        self.subscriptions_dirty = False
+                        g("sync_subs", lambda: None)()
+                    with LOCK:
+                        self.step()
+                        self.active_orders = any(p["phase"] != "open"
+                            for p in (self.state or {}).get("positions", {}).values())
+                except Exception as exc:
+                    with LOCK:
+                        if self.state: self.state["last_issue"] = "execution worker: " + str(exc)
+                    _err("execution account", exc)
+                    time.sleep(1)
+        threading.Thread(target=work, name="execution-account", daemon=True).start()
+
+
+EXECUTION_PORTFOLIO = None
+CAPITAL_BOOKS = {}
+CAPITAL_WAKE = threading.Event()
+WARM_KEYS = []
+
+
+def _start_capital_books():
+    CAPITAL_BOOKS.clear()
+    saved = S.setdefault("high_capital", {})
+    for capital in HIGH_CAPITAL:
+        for book, _, _ in ACCTS:
+            portfolio = ExecutionPortfolio(EXECUTION_AUDIT, book, capital)
+            if portfolio.account_id not in saved:
+                saved[portfolio.account_id] = portfolio.new_account(capital*10_000_000, CAPITAL_DELAY_MS)
+            CAPITAL_BOOKS[portfolio.account_id] = portfolio
+            portfolio.recover()
+    _save()
+
+    def work():
+        active = False
+        while True:
+            CAPITAL_WAKE.wait(.05 if active else .5)
+            CAPITAL_WAKE.clear()
+            try:
+                if any(book.subscriptions_dirty for book in CAPITAL_BOOKS.values()):
+                    with LOCK:
+                        for book in CAPITAL_BOOKS.values():
+                            book.subscriptions_dirty = False
+                    g("sync_subs", lambda: None)()
+                with LOCK:
+                    active = False
+                    for book in CAPITAL_BOOKS.values():
+                        try:
+                            book.step()
+                        except Exception as exc:
+                            book.state["last_issue"] = str(exc)
+                            _err(f"execution {book.account_id}", exc)
+                        active |= any(p["phase"] != "open" for p in book.state["positions"].values())
+                    changed = [book for book in CAPITAL_BOOKS.values() if book.dirty]
+                    if changed:
+                        _save()
+                        for book in changed: book.dirty = False
+            except Exception as exc:
+                _err("capital worker", exc)
+                time.sleep(.5)
+    threading.Thread(target=work, name="swing-capital", daemon=True).start()
+
 
 
 def _emit_execution_report(job, rows):
@@ -552,8 +1611,14 @@ def _fill_log(it, stage, quotes, px, spot, observed=None):
         _append(_p("swing_fills.csv"), FILL_COLS, dict(t=_ts(), intent=it["id"], kind=it["kind"],
                 rule=it["rule"], stage=stage, spot=_r(spot),
                 unit_pts=it["unit_pts"] if stage == "entry" else it.get("exit_value"), legs=json.dumps(legs)))
-        if EXECUTION_AUDIT is not None:
-            EXECUTION_AUDIT.submit(it, stage, quotes, px, observed)
+        for account, position in it["pos"].items():
+            for i, leg in enumerate(legs):
+                _exchange_event(event="reference_booking", order_id=f"{it['id']}/{stage}/{account}/{i+1}",
+                    book=account, stage=stage, signal=it["id"], rule=it["rule"], model=model,
+                    instrument=leg["instrument"], strike=leg["strike"], expiry=leg["expiry"],
+                    side=leg["action"], quantity=position["qty"], filled=position["qty"], price=leg["px"],
+                    decision_epoch=observed, quote_received_epoch=leg["quote_received_epoch"],
+                    reason="Original paper booking" if model == "current" else "Strict paper comparison")
     except Exception as e:
         _err("fill log", e)
 
@@ -601,7 +1666,7 @@ def _new_state():
                 done={}, acd=None, d1m={}, last_err=None, mexp_seen=[], mix_ref=dict(day=str(date.today()), t8=CFG["start_cash"]))
 
 def init(globals_dict):
-    global G, S, DIR, READY, EXECUTION_AUDIT
+    global G, S, DIR, READY, EXECUTION_AUDIT, EXECUTION_PORTFOLIO
     G = globals_dict
     DIR = os.path.join(g("DATA_DIR"), "swing"); os.makedirs(DIR, exist_ok=True)
     with LOCK:
@@ -622,6 +1687,13 @@ def init(globals_dict):
         READY = True; _save()
     EXECUTION_AUDIT = ExecutionReplay(_emit_execution_report)
     EXECUTION_AUDIT.start()
+    EXECUTION_PORTFOLIO = ExecutionPortfolio(EXECUTION_AUDIT)
+    with LOCK:
+        EXECUTION_PORTFOLIO.recover()
+        _save()
+    EXECUTION_PORTFOLIO.start()
+    with LOCK:
+        _start_capital_books()
     threading.Thread(target=_worker, name="swing-worker", daemon=True).start()
     threading.Thread(target=_loop, name="swing-loop", daemon=True).start()
     _event("Swing Lab ready: " + ", ".join(n for _, n, _ in ACCTS))
@@ -630,8 +1702,16 @@ def feed_keys():
     """Option legs the lab needs live quotes for (the app subscribes to these)."""
     try:
         if not READY or not S: return []
-        keys = [l["key"] for it in S["intents"].values() if it["status"] == "OPEN" and not it.get("strict") for l in it["legs"]]
+        with LOCK:
+            keys = [l["key"] for it in list(S["intents"].values()) if it["status"] in ("OPEN", "QUEUED", "CLOSING") and not it.get("strict") for l in it["legs"]]
+            if EXECUTION_PORTFOLIO is not None:
+                keys += EXECUTION_PORTFOLIO.keys()
+            for book in CAPITAL_BOOKS.values():
+                keys += book.keys()
+            keys += WARM_KEYS
+        keys = list(dict.fromkeys(keys))
         if EXECUTION_AUDIT is not None:
+            keys = list(dict.fromkeys(EXECUTION_AUDIT.pending_keys() + keys))
             EXECUTION_AUDIT.track(keys)
         return keys
     except Exception: return []
@@ -930,24 +2010,59 @@ def _interest():
 
 
 # ----------------------------------------------------------------------------- opening and closing
-def _open_swing(rule, exit_due, why):
-    """Open the swing trade for `rule` in every account that trades it: monthly spread (C) and, for P1/P2, weekly spread (C+)."""
-    if rule == "Q": return _open_q(exit_due, why)
-    spot = _spot()
-    if not spot: raise RuntimeError("no fresh Nifty price")
-    due = date.fromisoformat(exit_due); W = CFG["spread_pts"]
-    k1, k2 = round((spot - W) / 50) * 50, round((spot + W) / 50) * 50
+def _swing_structures(rule, due, spot):
+    if rule == "Q":
+        return [("M", due, ["Q"], "PE", (round(spot*.94/50)*50, round(spot*.91/50)*50))]
+    width = CFG["spread_pts"]
+    default = (round((spot-width)/50)*50, round((spot+width)/50)*50)
     structs = [("M", _monthly_after(due + timedelta(days=7)), ["L1"] if rule == "L1" else ["SW_M", "SW_CP"] if rule == "P3" else ["SW_M"])]
     if rule in ("P1", "P2"): structs.append(("W", _any_after(due + timedelta(days=2)), ["SW_CP", "P12W", "TR_W"] + (["P2W"] if rule == "P2" else ["P1W"])))
     if rule == "P2": structs.append(("WA", _any_after(due + timedelta(days=2)), ["P2ATM"]))     # P2 at the money / +600 (combined book)
-    for st, ex, tags in structs:
+    return [(st, ex, tags, "CE", (round(spot/50)*50, round((spot+600*spot/23500)/50)*50)
+             if st == "WA" else default) for st, ex, tags in structs]
+
+
+def _warm_entry_keys(nw):
+    """Subscribe around planned strikes using the instrument master before orders."""
+    if not S["enabled"] or not _is_trading(nw.date()) or not 9*60+8 <= _mins(nw) <= 15*60+28:
+        WARM_KEYS[:] = []
+        return
+    spot = _f(_quote(g("UNDERLYING_KEY")).get("ltp"))
+    opts = g("opts")
+    if not spot or opts is None or "strike" not in opts:
+        return
+    day = str(nw.date())
+    atm = round(spot/50)*50
+    targets = []
+    plan = next((p for p in (S.get("plan"), S.get("preview")) if p and p.get("day") == day), {})
+    if _mins(nw) <= _hm(CFG["swing_until"]) and plan.get("day") == day:
+        for entry in plan["entries"]:
+            if entry.get("skip"): continue
+            for _, expiry, _, typ, strikes in _swing_structures(entry["rule"], date.fromisoformat(entry["exit_due"]), spot):
+                targets.extend((expiry, typ, strike) for strike in strikes)
+    expiry = _any_after(nw.date())
+    targets += [(expiry, "CE", atm-CFG["acd_itm"]), (expiry, "PE", atm+CFG["acd_itm"]),
+                (_any_after(_next_trading(nw.date())), "CE", round(spot*.99/50)*50)]
+    wanted = []
+    for expiry, typ, strike in dict.fromkeys(targets):
+        matches = opts[(opts.exp == expiry) & (opts.option_type == typ)
+                       & (opts.strike.between(strike-100, strike+100))]
+        wanted.extend(matches.assign(distance=(matches.strike-strike).abs()).sort_values("distance").instrument_key)
+    WARM_KEYS[:] = list(dict.fromkeys(wanted))
+
+
+def _open_swing(rule, exit_due, why):
+    """Open the planned monthly or weekly structure in the eligible accounts."""
+    if rule == "Q": return _open_q(exit_due, why)
+    spot = _spot()
+    if not spot: raise RuntimeError("no fresh Nifty price")
+    due = date.fromisoformat(exit_due)
+    for st, ex, tags, typ, (k1, k2) in _swing_structures(rule, due, spot):
         if not any(_accts_for(t) for t in tags): continue
         try:
             if ex is None: raise RuntimeError("no suitable expiry in the instrument list")
-            if st == "WA": k1, k2 = round(spot / 50) * 50, round((spot + 600 * spot / 23500) / 50) * 50
-            else: k1, k2 = round((spot - W) / 50) * 50, round((spot + W) / 50) * 50
             book_t = time.time()
-            rows = _chain(ex); L, Sh = _leg(rows, "CE", k1), _leg(rows, "CE", k2)
+            rows = _chain(ex); L, Sh = _leg(rows, typ, k1), _leg(rows, typ, k2)
             L["book_t"] = Sh["book_t"] = book_t
             debit = _buy_px(L) - _sell_px(Sh)
             accts = list(dict.fromkeys(a for t in tags for a in _accts_for(t)))
@@ -999,6 +2114,23 @@ def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, ex
             raise RuntimeError("invalid spread value after live bid/ask pricing")
         observed = time.time()
     observed = time.time() if observed is None else observed
+    if not strict:
+        with LOCK:
+            S["seq"] += 1
+            iid = f"S{_now():%Y%m%d}-{S['seq']:03d}"
+            if EXECUTION_AUDIT is not None:
+                EXECUTION_AUDIT.capture(iid+"-entry", "entry", rule, legs, observed)
+            for capital in HIGH_CAPITAL:
+                for account in accts:
+                    book = CAPITAL_BOOKS.get(f"{capital}:{account}")
+                    if book is not None:
+                        try:
+                            book.signal(kind, rule, struct, legs, spot, label, exit_due, extra, iid, observed)
+                        except Exception as exc:
+                            _err(f"signal {book.account_id}", exc)
+            if EXECUTION_PORTFOLIO is not None and "core" in accts:
+                EXECUTION_PORTFOLIO.signal(kind, rule, struct, legs, spot, label, exit_due, extra, iid, observed)
+        CAPITAL_WAKE.set()
     if not strict and "core" in accts:
         with LOCK:
             comparison = S.get("strict_comparison")
@@ -1019,9 +2151,6 @@ def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, ex
             comparison = S["strict_comparison"]
             comparison["seq"] = comparison.get("seq", 0) + 1
             iid = f"STRICT-{comparison['seq']}"
-        else:
-            S["seq"] += 1
-            iid = f"S{_now():%Y%m%d}-{S['seq']:03d}"
         it = dict(id=iid, kind=kind, rule=rule, struct=struct, legs=legs, unit_pts=_r(unit_pts), spot_in=_r(spot), side=side, label=label, why=why,
                   t_in=_ts(), day_in=str(date.today()), exit_due=exit_due, stop_spot=_r(spot * (1 - CFG["stop_pct"] / 100)) if kind == "swing" else None,
                   status="OPEN", pos={}, skipped={}, mark=None, strict=strict)
@@ -1058,7 +2187,12 @@ def _open_intent(kind, rule, struct, legs, unit_pts, accts, spot, label, why, ex
                 comparison["last_skip"] = it["skipped"].get(STRICT, "could not size entry")
                 _save()
                 return None
+            _save()
             _event(f"{RULE_NAME.get(rule, rule)}: no account could afford {label}", "warn"); return None
+        if EXECUTION_AUDIT is not None:
+            if strict:
+                EXECUTION_AUDIT.capture(iid+"-entry", "entry", rule, legs, observed)
+            EXECUTION_AUDIT.submit(it, "entry", legs, [l["px"] for l in legs], observed)
         S["intents"][iid] = it; _save()
     _fill_log(it, "entry", legs, [l["px"] for l in legs], spot, observed)
     if strict:
@@ -1103,6 +2237,9 @@ def _close_intent(iid, reason):
                 exit_px = [(_sell_px(q) if l["side"] > 0 else _buy_px(q)) for l, q in zip(it["legs"], qs)]
         observed = time.time()
         value = sum(l["side"] * p for l, p in zip(it["legs"], exit_px))          # what the position is worth per unit now
+        if EXECUTION_AUDIT is not None and not settled:
+            EXECUTION_AUDIT.capture(iid+"-exit", "exit", it["rule"], it["legs"], observed)
+            EXECUTION_AUDIT.submit(it, "exit", qs, exit_px, observed)
         with LOCK:
             for a, p in it["pos"].items():
                 A = S["accts"][a]; qty = p["qty"]
@@ -1327,7 +2464,7 @@ def _unreal(a):
     return tot
 
 def _loop():
-    time.sleep(20); last_data = 0.0
+    time.sleep(20); last_data = last_warm = 0.0
     while True:
         try:
             nw = _now(); today = date.today(); ts = str(today); mn = _mins(nw)
@@ -1341,6 +2478,9 @@ def _loop():
                 if S["enabled"] and DATA["daily_day"] == ts and (not S.get("plan") or S["plan"].get("day") != ts or S["plan"].get("source") != "official"):
                     S["plan"] = _plan_for(today, DATA["daily"], "official"); _save(); _signal_log(S["plan"])
                     if S["plan"]["entries"]: _event("today's swing plan: " + ", ".join(e["rule"] + (" (skip: " + e["skip"] + ")" if e.get("skip") else "") for e in S["plan"]["entries"]))
+                if time.time()-last_warm >= 4:
+                    last_warm = time.time()
+                    _warm_entry_keys(nw)
                 trading = _is_trading(today)
                 if trading and _hm("09:15") <= mn < _hm("15:30"):
                     _mark(nw)
@@ -1367,6 +2507,11 @@ def _loop():
                             S["done"]["on"] = ts; _queue(("on_open", {}))
                 if trading and mn >= _hm(CFG["eod_at"]) and S["done"].get("eod") != ts:
                     S["done"]["eod"] = ts; _eod(nw); _save()
+                if trading and mn >= _hm(CFG["eod_at"]) and S["done"].get("capital_eod") != ts:
+                    for book in CAPITAL_BOOKS.values():
+                        book.log_equity(ts)
+                    S["done"]["capital_eod"] = ts
+                    _save()
                 if trading and mn >= _hm(CFG["preview_at"]) and DATA["daily"] and (not S.get("preview") or S["preview"].get("made", "")[:10] != ts):
                     bars = _today_bars()
                     if len(bars) > 300:
@@ -1506,7 +2651,7 @@ def _strict_view(core):
                 days=elapsed)
 
 
-def snapshot(include_comparison=False):
+def snapshot(include_comparison=False, include_execution=False):
     if not READY: return dict(ready=False)
     with LOCK:
         acd = S.get("acd") or {}; tr = _read(_p("swing_trades.csv"))
@@ -1516,6 +2661,8 @@ def snapshot(include_comparison=False):
         try: fq = _fill_quality()
         except Exception as e: fq = None; _err("fill quality", e)
         extra = {"strict_comparison": _strict_view(next(v for v in views if v["id"] == "core"))} if include_comparison else {}
+        if include_execution:
+            extra["execution_account"] = EXECUTION_PORTFOLIO.view() if EXECUTION_PORTFOLIO is not None else None
         return dict(**extra, ready=True, enabled=S["enabled"], created=S["created"], cfg=CFG, accts=views, q_per_lot=Q_PER_LOT, fillq=fq,
                     plan=S.get("plan"), preview=S.get("preview"), acd=dict((k, acd.get(k)) for k in ("day", "status", "gap", "prev_nr7", "A", "C", "D", "fired", "done", "prev_close", "src", "fired_ac", "fired_all")) if acd else None,
                     d1m_days=len(S["d1m"]), data=dict(daily_day=DATA["daily_day"], daily_last=DATA["daily"][-1][0] if DATA["daily"] else None, holidays_ok=DATA["hol_ok"]),
@@ -1524,6 +2671,17 @@ def snapshot(include_comparison=False):
 def _command(j):
     cmd = j.get("cmd")
     with LOCK:
+        if cmd == "start_execution_account":
+            if EXECUTION_PORTFOLIO is None: return False, "Execution simulator is starting"
+            try: delay = int(j.get("delay_ms", 250))
+            except (TypeError, ValueError): return False, "Invalid delay"
+            return EXECUTION_PORTFOLIO.start_account(delay)
+        if cmd == "execution_close":
+            a = S.get("execution_account") or {}
+            p = a.get("positions", {}).get(j.get("id"))
+            if not p: return False, "No such simulated position"
+            p["exit_reason"] = "closed by hand"
+            _save(); EXECUTION_PORTFOLIO.wake.set(); return True, ""
         if cmd == "start_strict_comparison":
             if S.get("strict_comparison"):
                 return True, ""
@@ -1560,21 +2718,28 @@ def _command(j):
             it["status"] = "QUEUED"; _queue(("close", dict(iid=it["id"], reason="closed by hand"))); return True, ""
         if cmd == "reset":
             if S["intents"]: return False, "close the open trades first"
+            if (S.get("execution_account") or {}).get("positions"):
+                return False, "Close the Execution account positions before resetting"
             if EXECUTION_AUDIT is not None and EXECUTION_AUDIT.summary()["pending"]:
                 return False, "Wait two seconds for the pending fill audit before resetting"
             if EXECUTION_AUDIT is not None:
                 EXECUTION_AUDIT.track([])
             stamp = _now().strftime("%Y%m%d_%H%M%S"); arch = _p(f"archive_{stamp}"); os.makedirs(arch, exist_ok=True)
-            for f in ("swing_state.json", "swing_trades.csv", "swing_equity.csv", "swing_events.log", "swing_fills.csv", "swing_signals.csv", "swing_realfills.csv", "swing_fill_quotes.csv", "swing_execution_replay.csv"):
+            for f in ("swing_state.json", "swing_trades.csv", "swing_equity.csv", "swing_events.log", "swing_fills.csv", "swing_signals.csv", "swing_realfills.csv", "swing_fill_quotes.csv", "swing_execution_replay.csv", "swing_execution_account.csv"):
                 if os.path.exists(_p(f)): shutil.move(_p(f), os.path.join(arch, f))
-            d1m, me_ = S["d1m"], S.get("mexp_seen", []); S.clear(); S.update(_new_state()); S["d1m"] = d1m; S["mexp_seen"] = me_; _save(); _event("fresh accounts started (old data archived)"); return True, ""
+            d1m, me_, high = S["d1m"], S.get("mexp_seen", []), S.get("high_capital", {})
+            capital_eod = S["done"].get("capital_eod")
+            S.clear(); S.update(_new_state()); S["d1m"] = d1m; S["mexp_seen"] = me_
+            S["high_capital"] = high
+            if capital_eod: S["done"]["capital_eod"] = capital_eod
+            _save(); _event("fresh original accounts started (old data archived)"); return True, ""
     return False, "unknown command"
 
 def register_routes(app):
     from flask import jsonify, request, Response
     @app.route("/api/swing/state", endpoint="swing_state")
     def _state():
-        try: return jsonify(snapshot(request.args.get("compare") == "1"))
+        try: return jsonify(snapshot(request.args.get("compare") == "1", request.args.get("execution") == "1"))
         except Exception as e: return jsonify(ready=False, error=str(e)), 500
     @app.route("/api/swing/cmd", methods=["POST"], endpoint="swing_cmd")
     def _cmd():
@@ -1590,9 +2755,33 @@ def register_routes(app):
             metrics["csv_bytes"] = 0
         metrics["available"] = EXECUTION_AUDIT is not None
         return jsonify(metrics)
+    @app.route("/api/swing/high-capital", endpoint="swing_high_capital")
+    def _high_capital():
+        if not READY or not CAPITAL_BOOKS:
+            return jsonify(ready=False)
+        capital = request.args.get("capital", default=10, type=int)
+        if capital not in HIGH_CAPITAL:
+            return jsonify(error="Unknown capital size"), 400
+        with LOCK:
+            selected = request.args.get("book", "core")
+            books = [dict(portfolio.capital_view(book == selected), id=book, name=name)
+                     for book, name, _ in ACCTS
+                     if (portfolio := CAPITAL_BOOKS.get(f"{capital}:{book}")) is not None]
+            return jsonify(ready=True, enabled=S["enabled"], capital=capital, choices=HIGH_CAPITAL,
+                           books=books, quote_wait_ms=ExecutionReplay.WAIT_NS//1_000_000,
+                           limit_bps=CAPITAL_LIMIT_BPS, audit=EXECUTION_AUDIT.summary())
+    @app.route("/api/swing/execution-windows.jsonl", endpoint="swing_execution_windows")
+    def _execution_windows():
+        path = _p("swing_execution_windows.log")
+        if READY and os.path.isfile(path):
+            from flask import send_file
+            return send_file(path, mimetype="application/x-ndjson", as_attachment=True,
+                             download_name="swing_execution_windows.jsonl", conditional=True)
+        return Response(b"", mimetype="application/x-ndjson",
+                        headers={"Content-Disposition": "attachment; filename=swing_execution_windows.jsonl"})
     @app.route("/api/swing/<name>.csv", endpoint="swing_csv")
     def _csv(name):
-        f = {"trades": "swing_trades.csv", "equity": "swing_equity.csv", "fills": "swing_fills.csv", "signals": "swing_signals.csv", "realfills": "swing_realfills.csv", "fillquotes": "swing_fill_quotes.csv", "execution": "swing_execution_replay.csv"}.get(name)
+        f = {"trades": "swing_trades.csv", "equity": "swing_equity.csv", "fills": "swing_fills.csv", "signals": "swing_signals.csv", "realfills": "swing_realfills.csv", "fillquotes": "swing_fill_quotes.csv", "execution": "swing_execution_replay.csv", "execution-account": "swing_execution_account.csv", "capital-orders": "swing_capital_orders.csv", "capital-equity": "swing_capital_equity.csv"}.get(name)
         if not f: return Response("not found", 404)
         if READY and os.path.exists(_p(f)):
             from flask import send_file
@@ -1613,7 +2802,7 @@ def inject(html):
             out = out.replace(old, new)
         rep("</style></head><body>", SW_CSS + "</style></head><body>")
         rep('<div class="page" id="vSettings">', SW_PAGE + '<div class="page" id="vSettings">')
-        rep("['lab','🤖 Auto Lab'],", "['lab','🤖 Auto Lab'],['swing','🌊 Swing'],")
+        rep("['trades','", "['swing','🌊 Swing'],['trades','")
         rep("if(v==='lab')labLoad();", "if(v==='lab')labLoad();if(v==='swing')swLoad();")
         rep("['position','signals','score','lab','trades','settings'].includes(prev)", "['position','signals','score','lab','swing','trades','settings'].includes(prev)")
         rep("</script></body></html>", SW_JS + "</script></body></html>")

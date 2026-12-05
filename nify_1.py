@@ -171,6 +171,11 @@ MSGS = []; SNAP = {"status": "STARTING"}
 cmdq = queue.Queue(); ENGINE_STOP = threading.Event()
 AUTO = AUTO_REENTER; FORCE = False; REPLAN_NOW = False
 TOKEN = ""; HDR = {}; opts = None; LOT = 75; EXPIRY0 = None
+OPTION_ORDER_SPECS = {}
+
+
+def option_order_spec(key):
+    return OPTION_ORDER_SPECS.get(key, {})
 streamer = None; feed_open = False
 
 def now_ist(): return datetime.now(IST)
@@ -186,6 +191,19 @@ def charges(orders):
         if side == "S": stt += t*0.0015
         else: stamp += t*0.00003
     return b + txn + sebi + ipft + 0.18*(b+txn+sebi+ipft) + stt + stamp
+
+
+def paper_option_charges(side, price, quantity, trading_day):
+    """Standard Upstox NSE option estimate, one executed child order."""
+    if quantity <= 0:
+        return 0.
+    premium = price*quantity
+    exchange = premium*(.0003553 if trading_day >= date(2026, 3, 1) else .0003503)
+    ipft = premium*(.000000001 if trading_day >= date(2026, 3, 1) else .000005)
+    sebi = premium*.000001
+    brokerage = 20.
+    tax = premium*(.0015 if trading_day >= date(2026, 4, 1) else .001) if side == "S" else premium*.00003
+    return round(brokerage+exchange+ipft+sebi+.18*(brokerage+exchange+ipft)+tax, 2)
 
 def _ncdf(x): return 0.5*(1+math.erf(x/math.sqrt(2)))
 def _npdf(x): return math.exp(-0.5*x*x)/math.sqrt(2*math.pi)
@@ -209,10 +227,15 @@ def refresh_pairs():
     pairs = [pos_legs(p) for p in list(POSITIONS) if p.get("status") != "CLOSED"]+([CUR_LEGS] if CUR_LEGS[0] else [])
     ACTIVE_PAIRS = list(dict.fromkeys(pairs)); new = [k for pr in ACTIVE_PAIRS for k in pr if k not in SEEDED and k not in SEED_PEND]
     if new: SEED_PEND.update(new); seed_async(*new)
+SUBS_LOCK = threading.RLock()
+
 def sync_subs():
-    want = set(feed_keys()); add, rem = list(want-SUBSCRIBED), list(SUBSCRIBED-want)
-    if (add or rem) and streamer is not None and feed_open:
-        change_subs(rem, add); SUBSCRIBED.clear(); SUBSCRIBED.update(want)
+    # The execution simulator may request the selected legs before its arrival
+    # deadline. Serialize this with the existing main-engine subscription sync.
+    with SUBS_LOCK:
+        want = set(feed_keys()); add, rem = list(want-SUBSCRIBED), list(SUBSCRIBED-want)
+        if (add or rem) and streamer is not None and feed_open:
+            change_subs(rem, add)
 def cur_side():
     return (state.get("side") or (state.get("plan") or {}).get("side") or "PUT")
 def OT(): return "CE" if cur_side() == "CALL" else "PE"
@@ -446,7 +469,7 @@ def find_fut_api():
     return ""
 
 def load_opts():
-    global opts, LOT
+    global opts, LOT, OPTION_ORDER_SPECS
     today = date.today().strftime("%Y%m%d"); path = f"{DATA_DIR}/instruments_{today}.csv.gz"
     for f in os.listdir(DATA_DIR):
         if f.startswith("instruments_") and f != os.path.basename(path): os.remove(os.path.join(DATA_DIR, f))
@@ -457,7 +480,7 @@ def load_opts():
             with open(path, "wb") as f: shutil.copyfileobj(r.raw, f)
     # read in pieces and keep only the rows we use: the whole file (every NSE/BSE/MCX instrument) took a few hundred MB and the cloud plan has 512 MB
     keep = []
-    for ch in pd.read_csv(path, low_memory=False, chunksize=40000, usecols=lambda c: c in {"exchange", "name", "option_type", "expiry", "lot_size", "instrument_key", "instrument_type", "tradingsymbol"}):
+    for ch in pd.read_csv(path, low_memory=False, chunksize=40000, usecols=lambda c: c in {"exchange", "name", "option_type", "expiry", "strike", "lot_size", "tick_size", "freeze_quantity", "instrument_key", "instrument_type", "tradingsymbol"}):
         m = ((ch.exchange == "NSE_FO") & (ch.name == UNDERLYING_NAME)) | ((ch.exchange == "NSE_EQ") & (ch.tradingsymbol.isin(list(NIFTY_WEIGHTS))))
         if m.any(): keep.append(ch[m])
     inst = pd.concat(keep, ignore_index=True); del keep
@@ -465,11 +488,22 @@ def load_opts():
     try: __import__("ctypes").CDLL("libc.so.6").malloc_trim(0)      # hand freed memory back to the system (Linux)
     except Exception: pass
     opts = inst[(inst.exchange == "NSE_FO") & (inst.name == UNDERLYING_NAME) & (inst.option_type.isin(["PE", "CE"]))].copy()
+    if "strike" in opts:
+        opts["strike"] = pd.to_numeric(opts["strike"], errors="coerce")
     assert len(opts) > 0, "No Nifty options found in the instrument file"
     n = pd.to_numeric(opts["expiry"], errors="coerce")
     opts["exp"] = (pd.to_datetime(n, unit="ms", utc=True).dt.tz_convert("Asia/Kolkata").dt.date if n.notna().all()
                    else pd.to_datetime(opts["expiry"]).dt.date)
     LOT = int(opts.lot_size.iloc[0]); print("Lot size:", LOT)
+    OPTION_ORDER_SPECS = {}
+    for row in opts.itertuples():
+        tick = _f(getattr(row, "tick_size", None))
+        freeze = _f(getattr(row, "freeze_quantity", None))
+        lot = _f(row.lot_size)
+        OPTION_ORDER_SPECS[row.instrument_key] = dict(
+            lot_size=int(lot) if lot and math.isfinite(lot) and lot > 0 else LOT,
+            tick_size=tick if tick and math.isfinite(tick) and tick > 0 else .05,
+            freeze=int(freeze) if freeze and math.isfinite(freeze) and freeze > 0 else None)
     try:
         if not USE_HEAVYWEIGHTS: raise RuntimeError("switched off to save memory (USE_HEAVYWEIGHTS = False)")
         e = inst[(inst.exchange == "NSE_EQ") & (inst.tradingsymbol.isin(list(NIFTY_WEIGHTS)))].drop_duplicates("tradingsymbol")
@@ -677,7 +711,8 @@ def on_message(m):
             if top:
                 q.update(bid=_f(top.get("bidP")), ask=_f(top.get("askP")),
                          bidq=_f(top.get("bidQ")), askq=_f(top.get("askQ")),
-                         book_t=time.time(), quote_received_t=None, quote_source="websocket",
+                         book_t=time.time(), book_mono_ns=time.perf_counter_ns(),
+                         quote_received_t=None, quote_source="websocket",
                          feed_tick_ms=_f(m.get("currentTs")))
             og = src.get("optionGreeks")
             if og:
@@ -687,10 +722,10 @@ def on_message(m):
             if _f(src.get("vtt")) is not None: q["vtt"] = _f(src["vtt"])
             if len(RAW) < 4 and "|" in key and key != UNDERLYING_KEY: RAW.append(f)
             if q:
-                LAST_WS_SET(); ingest(key, q)
                 if top:
                     try: swinglab.audit_received_quote(key, q, lv if lv else [top])
                     except Exception: pass
+                LAST_WS_SET(); ingest(key, q)
                 if RECORD_TICKS and q.get("ltp") is not None and key not in EQ_KEYS.values(): record_tick(key, q, src, ltpc, lv, top)
     except Exception as e: print("tick parse error:", e)
 
@@ -705,7 +740,11 @@ def _connect(keys):
     st_ = upstox_client.MarketDataStreamerV3(upstox_client.ApiClient(cfg), list(keys), "full")
     def _open(*a):
         global feed_open, _backoff, _reconnecting
-        feed_open = True; _backoff = 5; _reconnecting = False; print("WebSocket connected")
+        with SUBS_LOCK:
+            if streamer is not st_: return
+            SUBSCRIBED.clear(); SUBSCRIBED.update(keys)
+            feed_open = True; _backoff = 5; _reconnecting = False
+        print("WebSocket connected")
     def _lost(*a):
         global _reconnecting
         if a and not isinstance(a[0], (int, type(None))): print("WS error:", a[0])
@@ -727,8 +766,12 @@ def start_feed(keys): _connect(keys)
 
 def change_subs(old_keys, new_keys):
     try:
-        if old_keys: streamer.unsubscribe(list(old_keys))
-        if new_keys: streamer.subscribe(list(new_keys), "full")
+        if old_keys:
+            streamer.unsubscribe(list(old_keys))
+            SUBSCRIBED.difference_update(old_keys)
+        if new_keys:
+            streamer.subscribe(list(new_keys), "full")
+            SUBSCRIBED.update(new_keys)
     except Exception as e: print("resubscribe failed:", e)
 
 START_T = time.time()
@@ -1748,6 +1791,138 @@ def engine():
 
 # ------------------------------------------------------------------ web server
 app = Flask(__name__); logging.getLogger("werkzeug").setLevel(logging.ERROR)
+
+
+class MockExchangeBlotter:
+    """Records simulated order messages. This observer never decides or applies a fill."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.events = queue.Queue(maxsize=32768)
+        self.recent = collections.deque(maxlen=1200)
+        self.lock = threading.Lock()
+        self.counters = collections.Counter()
+        self.wake = threading.Event()
+        self.worker = None
+        self.last_error = ""
+
+    def _path(self, day):
+        return os.path.join(self.directory, f"orders-{day}.log")
+
+    def start(self):
+        if self.worker is not None:
+            return
+        try:
+            os.makedirs(self.directory, exist_ok=True)
+            with open(self._path(str(now_ist().date())), "rb") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, size-2_000_000))
+                if size > 2_000_000:
+                    fh.readline()
+                for line in fh:
+                    try:
+                        self.recent.append(json.loads(line))
+                    except (ValueError, UnicodeError):
+                        continue
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            self.last_error = str(exc)
+        self.worker = threading.Thread(target=self._write, name="mock-exchange-log", daemon=True)
+        self.worker.start()
+
+    def record(self, event):
+        now = now_ist()
+        row = dict(event, received_at=now.isoformat(timespec="milliseconds"), day=str(now.date()))
+        with self.lock:
+            self.recent.append(row)
+            self.counters[row["event"]] += 1
+            try:
+                self.events.put_nowait(row)
+            except queue.Full:
+                self.counters["log_overflow"] += 1
+                return
+        self.wake.set()
+
+    def _write(self):
+        pending = None
+        while True:
+            self.wake.wait(.25)
+            self.wake.clear()
+            if pending is None:
+                batch = {}
+                for _ in range(512):
+                    try:
+                        event = self.events.get_nowait()
+                    except queue.Empty:
+                        break
+                    batch.setdefault(event["day"], []).append(event)
+                pending = list(batch.items())
+            try:
+                os.makedirs(self.directory, exist_ok=True)
+                while pending:
+                    day, rows = pending[0]
+                    with open(self._path(day), "a", encoding="utf-8") as fh:
+                        fh.writelines(json.dumps(row, separators=(",", ":"))+"\n" for row in rows)
+                    pending.pop(0)
+                    for _ in rows:
+                        self.events.task_done()
+                pending = None
+                with self.lock:
+                    self.last_error = ""
+                if not self.events.empty():
+                    self.wake.set()
+            except (OSError, ValueError) as exc:
+                with self.lock:
+                    self.last_error = str(exc)
+                    self.counters["write_errors"] += 1
+                time.sleep(1)
+
+    def snapshot(self, capital=None, order=None):
+        with self.lock:
+            rows = [row for row in reversed(self.recent)
+                    if (capital is None or row.get("capital_cr") == capital)
+                    and (not order or order in row.get("order_id", "").lower())]
+            return dict(events=rows[:180], counts=dict(self.counters),
+                        queued=self.events.qsize(), last_error=self.last_error,
+                        today=str(now_ist().date()))
+
+    def flush(self, seconds=2):
+        deadline = time.monotonic()+seconds
+        self.wake.set()
+        while self.events.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(.02)
+
+
+MOCK_EXCHANGE = MockExchangeBlotter(os.path.join(DATA_DIR, "exchange"))
+
+
+def record_exchange_event(event):
+    MOCK_EXCHANGE.record(event)
+
+
+@app.get("/api/exchange/events")
+def api_exchange_events():
+    capital = request.args.get("capital", type=int)
+    order = request.args.get("order", "").strip().lower()[:100]
+    return jsonify(MOCK_EXCHANGE.snapshot(capital, order))
+
+
+@app.get("/api/exchange/orders.jsonl")
+def api_exchange_download():
+    from flask import send_file
+    day = request.args.get("date", str(now_ist().date()))
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except ValueError:
+        return jsonify(error="Use YYYY-MM-DD"), 400
+    path = MOCK_EXCHANGE._path(day)
+    if not os.path.isfile(path):
+        return Response("", mimetype="application/x-ndjson", headers={
+            "Content-Disposition": f"attachment; filename=mock-orders-{day}.jsonl"})
+    return send_file(path, mimetype="application/x-ndjson", as_attachment=True,
+                     download_name=f"mock-orders-{day}.jsonl", conditional=True)
 
 @app.after_request
 def compress_state_response(response):
@@ -3109,6 +3284,7 @@ def main():
     global TOKEN, HDR, EXPIRY0, session, state
     print(__doc__)
     _cloud_setup()
+    MOCK_EXCHANGE.start()
     TOKEN = _cloud_token()
     if not TOKEN and ON_CLOUD: print("UPSTOX_TOKEN is not set."); sys.exit(1)
     if not TOKEN:
@@ -3120,7 +3296,8 @@ def main():
     chainrec.start(globals()); autolab.init(globals()); autolab.register_routes(app)
     try: swinglab.init(globals()); swinglab.register_routes(app)      # Swing lab: five paper accounts (Option C, C+, A/C/D and combinations)
     except Exception as _e: print("Swing lab could not start:", _e)
-    globals()["HTML"] = mobile.inject(swinglab.inject(autolab.inject(HTML)))
+    dashboard = mobile.inject(swinglab.inject(autolab.inject(HTML)))
+    globals()["HTML"] = dashboard.replace("const MORE=[", "const MORE=[['exchange','⇄','Exchange'],", 1)
     try:
         TRIGGERS[:] = json.load(open(TRIG_PATH)) if os.path.exists(TRIG_PATH) else []
         for _t in TRIGGERS: _t["last"] = None
@@ -3128,7 +3305,11 @@ def main():
     today = str(now_ist().date())
     session = json.load(open(SESSION_PATH)) if os.path.exists(SESSION_PATH) else {}
     if session.get("date") != today: session = dict(date=today, realized=0.0, n=0)
-    if ON_CLOUD: persist.start_background(on_stop=ENGINE_STOP.set)   # started early: saves keep running even if a later start-up step fails
+    if ON_CLOUD:
+        def stop_and_flush_exchange():
+            ENGINE_STOP.set()
+            MOCK_EXCHANGE.flush()
+        persist.start_background(on_stop=stop_and_flush_exchange)
     EXPIRY0 = choose_expiry(); print("Expiry:", EXPIRY0)
     plan0 = None
     for _try in range(6):          # Upstox can return a chain with no prices/deltas (pre-open, hiccups): retry instead of crashing
@@ -3291,6 +3472,15 @@ body[data-view=bullset] #vSettings,body[data-view=bearset] #vSettings,body[data-
 #vSettings h3{margin:0 0 4px;font-size:18px}
 body[data-view=directset] .main{grid-template-columns:1fr}body[data-view=directset] #vPanel,body[data-view=directset] #vChart{display:none}body[data-view=directset] #vSettings{display:block}
 body[data-view=score] .main{grid-template-columns:1fr}body[data-view=score] #vPanel,body[data-view=score] #vChart{display:none}body[data-view=score] #vScore{display:block}
+body[data-view=exchange] .main{grid-template-columns:1fr}
+body[data-view=exchange] #vPanel,body[data-view=exchange] #vChart{display:none}
+body[data-view=exchange] #vExchange{display:block}
+#exControls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#exControls label{display:flex;align-items:center;gap:6px}
+#exOrders{overflow-x:auto;margin-top:10px}
+#exOrders table{width:100%;white-space:nowrap}
+#exOrders td:first-child,#exOrders th:first-child{text-align:left}
+#exStatus{color:var(--mut)}
 body.bt #chart{outline:2px solid #f5c542;outline-offset:-2px}
 </style></head><body>
 <div class="top"><b style="font-size:16px">NIFTY bull put spread</b><span id="pst" class="pill"></span><span id="pfeed" class="pill"></span>
@@ -3307,6 +3497,28 @@ body.bt #chart{outline:2px solid #f5c542;outline-offset:-2px}
 <div class="right" id="vPanel"><div id="acct"></div><div id="poslist"></div><div id="cards" class="cards"></div><div id="pnlchart"></div><div id="details"></div><div id="legs"></div><div id="nets" class="cards"></div><div id="rules"></div>
  <h4>Trigger lines</h4><div id="trigs"></div>
  <h4>Log</h4><div id="log" class="log"></div></div>
+<div class="page" id="vExchange">
+  <h3>Mock Exchange</h3>
+  <p>Read-only log of simulated Swing desk orders. Positions and P&amp;L stay in Swing Lab.</p>
+  <div id="exControls">
+    <label>Capital <select id="exCapital" onchange="loadExchange()"><option value="">All</option><option value="1">₹1 crore</option><option value="5">₹5 crore</option><option value="10">₹10 crore</option><option value="20">₹20 crore</option><option value="100">₹100 crore</option></select></label>
+    <label>Order ID <input id="exOrder" type="search" maxlength="100" placeholder="Filter orders" oninput="loadExchange()"></label>
+    <label>Export date <input id="exDate" type="date"></label>
+    <a class="btn" id="exDownload" href="/api/exchange/orders.jsonl" download>Download full order log</a>
+  </div>
+  <p id="exStatus">Waiting for the order log…</p>
+  <div id="exOrders"></div>
+  <details style="margin:16px 0">
+    <summary>Compare with actual broker orders</summary>
+    <p>Use a mock JSONL export and a final Upstox Order Book JSON. Files stay in this browser. Match orders by an exact mock ID in the broker tag, or enter pairs below.</p>
+    <p><label>Mock order log <input id="exMockFile" type="file" accept=".jsonl,.log"></label>
+       <label>Broker order book <input id="exBrokerFile" type="file" accept=".json"></label></p>
+    <label for="exOrderPairs">Optional order pairs, one mock child ID and broker order ID per line</label>
+    <textarea id="exOrderPairs" rows="3" style="display:block;width:min(100%,650px)" placeholder="mock-child-id,broker-order-id"></textarea>
+    <button type="button" onclick="compareExchangeOrders()">Compare orders</button>
+    <div id="exComparison" aria-live="polite"></div>
+  </details>
+</div>
 <div class="page" id="vTrades"><div id="tstats"></div>
  <p><a class="btn" href="/api/trades.csv" download>Download trades.csv</a><a class="btn" href="/api/events.csv" download>Download trade_events.csv</a>
  <span style="opacity:.6">also saved in the spread_data folder: one row per closed trade with full data, plus an entry/exit event log</span></p><div id="ttable"></div></div>
@@ -3888,12 +4100,128 @@ $('bstop').onclick=()=>{if(confirm('Stop the engine and exit? An open trade stay
 $('applyset').onclick=()=>{const o={};document.querySelectorAll('#settings [data-k]').forEach(e=>{o[e.dataset.k]=e.type==='checkbox'?e.checked:e.value;});post('/api/settings',o);};
 
 let view=localStorage.getItem('view')||'split';
-const VIEWS=[['chart','📈 Chart'],['split','◫ Split'],['position','📋 Position'],['signals','📡 Signals'],['score','🏆 Scorecard'],['trades','📒 Trades'],['settings','⚙ Settings']];
+const VIEWS=[['chart','📈 Chart'],['split','◫ Split'],['position','📋 Position'],['signals','📡 Signals'],['score','🏆 Scorecard'],['trades','📒 Trades'],['exchange','EXCHANGE'],['settings','⚙ Settings']];
 function setView(v){const prev=view;view=v;setBuilt=false;document.body.dataset.view=v;try{localStorage.setItem('view',v);}catch(e){}
  [...$('nav').children].forEach(b=>b.classList.toggle('act',b.dataset.v===v));
  if(v==='trades')loadTrades();if(v==='settings')buildSettings();if(v==='score')loadScore();
+ if(v==='exchange')loadExchange();
  if(['position','signals','score','trades','settings'].includes(prev)&&['chart','split'].includes(v))setTimeout(loadFull,200);}
 VIEWS.forEach(([v,t])=>{const b=document.createElement('button');b.textContent=t;b.dataset.v=v;b.onclick=()=>setView(v);$('nav').appendChild(b);});
+let exRequest=0;
+const exEscape=value=>String(value??'').replace(/[&<>"]/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+async function loadExchange(){
+ const requestId=++exRequest;
+ const query=new URLSearchParams({capital:$('exCapital').value,order:$('exOrder').value.trim()});
+ try{
+  const response=await fetch('/api/exchange/events?'+query);
+  if(!response.ok)throw Error('Could not load order events');
+  const data=await response.json();
+  if(requestId!==exRequest||view!=='exchange')return;
+  if(!$('exDate').value)$('exDate').value=data.today;
+  const c=data.counts;
+  $('exStatus').textContent=data.events.length+' recent events · '+(c.received||0)+' received this session · '
+   +(c.fill||0)+' fill events · '+data.queued+' queued for disk'
+   +(c.log_overflow?' · '+c.log_overflow+' events dropped':'')
+   +(data.last_error?' · Log write error: '+data.last_error:'');
+  if(!data.events.length){$('exOrders').textContent='No order events match this view yet.';return;}
+  const fields=['Time (IST)','Event','Book','Order ID','Rule','Stage','Contract','Side','Units','Filled','Price','Reason'];
+  const rows=data.events.map(o=>{
+   const book=o.capital_cr?'₹'+o.capital_cr+' Cr / '+o.book:(o.book||'Original');
+   const values=[o.received_at.slice(11,23),o.event.replaceAll('_',' '),book,o.order_id,o.rule,o.stage,
+    [o.instrument,o.strike,o.expiry].filter(Boolean).join(' · '),o.side,o.quantity,o.filled,o.price,o.reason];
+   return '<tr>'+values.map(v=>'<td>'+exEscape(v)+'</td>').join('')+'</tr>';
+  }).join('');
+  $('exOrders').innerHTML='<table><thead><tr>'+fields.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows+'</tbody></table>';
+ }catch(e){if(requestId===exRequest)$('exStatus').textContent=e.message;}
+}
+$('exDownload').onclick=()=>{$('exDownload').href='/api/exchange/orders.jsonl?'+new URLSearchParams({date:$('exDate').value});};
+setInterval(()=>{if(view==='exchange')loadExchange();},1000);
+
+function scoreExchangeOrders(events, records, explicit){
+ const simulated=new Map(), used=new Set(), groups=new Map();
+ const terminal=new Set(['complete','cancelled','rejected']);
+ const broker=new Map();
+ for(const record of records){
+  const id=String(record.order_id??'').trim();
+  if(id)broker.set(id,record);
+ }
+ for(const event of events){
+  if(!event.parent||!event.order_id)continue;
+  const state=simulated.get(event.order_id)||{};
+  if(event.event==='received')state.received=event;
+  if(event.event==='accepted')state.tick=Number(event.tick_size);
+  if(event.event==='fill'){state.fill=event;if(Number(event.remaining)===0)state.ended=true;}
+  if(['cancelled','expired','rejected'].includes(event.event))state.ended=true;
+  simulated.set(event.order_id,state);
+ }
+ const cases={unmatched:0, open:0, mismatch:0, missingTick:0, duplicate:0};
+ const tagCounts=new Map();
+ for(const actual of broker.values()){
+  const tag=String(actual.mock_order_id||actual.tag||'').trim();
+  if(simulated.has(tag))tagCounts.set(tag,(tagCounts.get(tag)||0)+1);
+ }
+ const pairs=new Map(explicit);
+ for(const [id,actual] of broker){
+  const tag=String(actual.mock_order_id||actual.tag||'').trim();
+  if(simulated.has(tag)&&tagCounts.get(tag)===1&&!pairs.has(tag))pairs.set(tag,id);
+ }
+ const brokerPairCounts=new Map();
+ for(const id of pairs.values())brokerPairCounts.set(id,(brokerPairCounts.get(id)||0)+1);
+ for(const [mockId,paper] of simulated){
+  const brokerId=pairs.get(mockId), actual=broker.get(brokerId);
+  if(!actual){cases.unmatched++;continue;}
+  if(used.has(brokerId)||brokerPairCounts.get(brokerId)>1){cases.duplicate++;continue;}
+  used.add(brokerId);
+  if(!paper.received||!paper.ended||!terminal.has(String(actual.status||'').trim().toLowerCase())){cases.open++;continue;}
+  const r=paper.received, requested=Number(r.quantity), actualQty=Number(actual.filled_quantity);
+  const paperQty=Number(paper.fill?.filled||0), price=Number(paper.fill?.price), actualPrice=Number(actual.average_price);
+  if(actual.filled_quantity==null||actual.filled_quantity===''||!Number.isInteger(actualQty)||actualQty<0
+     ||actualQty>requested||Number(actual.quantity)!==requested
+     ||String(actual.instrument_token||actual.instrument_key||'')!==r.instrument
+     ||String(actual.transaction_type||'').toLowerCase()!==r.side
+     ||(actualQty>0&&!(actualPrice>0))||(paperQty>0&&!(price>0))){cases.mismatch++;continue;}
+  const qtyMatch=paperQty===actualQty;
+  const tick=Number(paper.fill?.tick_size||paper.tick);
+  if(qtyMatch&&paperQty>0&&!(tick>0)){cases.missingTick++;continue;}
+  const lots=requested/Number(r.lot_size), bucket=lots===1?'1 lot':lots<=10?'2–10 lots':'11+ lots';
+  const group=groups.get(bucket)||{count:0, exact:0, matched:0, bothFilled:0, priceError:0};
+  group.count++;
+  if(qtyMatch)group.exact++;
+  if(qtyMatch&&(paperQty===0||Math.abs(price-actualPrice)<=tick+1e-8))group.matched++;
+  if(paperQty>0&&actualQty>0){group.bothFilled++;group.priceError+=Math.abs(price-actualPrice);}
+  groups.set(bucket,group);
+ }
+ return {groups,cases,observed:simulated.size,brokerCount:broker.size};
+}
+async function compareExchangeOrders(){
+ const target=$('exComparison');
+ try{
+  const mock=$('exMockFile').files[0], broker=$('exBrokerFile').files[0];
+  if(!mock||!broker)throw Error('Choose both files to compare.');
+  if(mock.size>64*1024*1024||broker.size>16*1024*1024)throw Error('Use a smaller export, such as one trading day.');
+  const files=await Promise.all([mock.text(),broker.text()]);
+  const mockRows=files[0].replace(/^\uFEFF/,'').split(/\r?\n/).filter(line=>line.trim()).map(line=>JSON.parse(line));
+  const payload=JSON.parse(files[1].replace(/^\uFEFF/,''));
+  const orders=Array.isArray(payload)?payload:payload.data;
+  if(!Array.isArray(orders))throw Error('Use an Upstox Order Book response with a data array.');
+  const pairs=new Map();
+  for(const line of $('exOrderPairs').value.split(/\r?\n/)){
+   if(!line.trim())continue;
+   const ids=line.split(',').map(x=>x.trim());
+   if(ids.length!==2||ids.some(x=>!x)||pairs.has(ids[0]))throw Error('Use one unique mock ID,broker ID pair per line.');
+   pairs.set(ids[0],ids[1]);
+  }
+  const {groups,cases,observed,brokerCount}=scoreExchangeOrders(mockRows,orders,pairs);
+  const eligible=[...groups.values()].reduce((n,g)=>n+g.count,0);
+  const pct=(count,total)=>total?(100*count/total).toFixed(1)+'%':'–';
+  const rows=[...groups].map(([bucket,g])=>'<tr><td>'+bucket+'</td><td>'+g.count+'</td><td>'+pct(g.exact,g.count)
+   +'</td><td>'+pct(g.matched,g.count)+'</td><td>'+(g.bothFilled?(g.priceError/g.bothFilled).toFixed(3):'–')+'</td></tr>').join('');
+  target.innerHTML='<p>'+eligible+' eligible pairs · '+observed+' mock child orders · '+brokerCount+' broker orders</p>'
+   +'<p>'+Object.entries(cases).map(([reason,count])=>count+' '+reason).join(' · ')+'</p>'
+   +(rows?'<table><thead><tr><th>Requested size</th><th>Pairs</th><th>Exact quantity</th><th>Quantity + price within 1 tick</th><th>Mean price error (₹)</th></tr></thead><tbody>'+rows+'</tbody></table>'
+     :'<p>No eligible pairs. No accuracy percentage calculated.</p>');
+ }catch(e){target.textContent=e.message;}
+}
 async function loadTrades(){try{const d=await (await fetch('/api/trades')).json(),st=d.stats;
  $('tstats').innerHTML=card('Closed trades',st.n,`${st.wins} wins · ${st.win_rate.toFixed(0)}% win rate`)+card('Total net',`<span class="${cls(st.total)}">${money(st.total)}</span>`,'after charges')+
   card('Average / trade',money(st.avg),'')+card('Best / worst',`${money(st.best)} / ${money(st.worst)}`,'')+card('Total charges','₹'+Math.round(st.charges),'');
@@ -3949,5 +4277,5 @@ if __name__ == "__main__":
         main()
     finally:   # crash or engine stop: save to the data repo before the process exits (Render then restarts it)
         if ON_CLOUD:
-            try: ENGINE_STOP.set(); time.sleep(2); persist.push_now("exit"); persist.push_ticks("exit")
+            try: ENGINE_STOP.set(); MOCK_EXCHANGE.flush(); time.sleep(2); persist.push_now("exit"); persist.push_ticks("exit")
             except Exception as _e: print("[persist] final save failed:", _e, flush=True)
