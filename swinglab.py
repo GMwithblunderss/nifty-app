@@ -128,6 +128,7 @@ FILL_QUOTE_COLS = ("t_ist", "intent", "model", "rule", "stage", "target_seconds"
 
 
 class ExecutionReplay:
+    AUDIT_VERSION = "swing-fresh-capture-v2"
     DELAYS_MS = (50, 100, 250, 500)
     WINDOW_NS = 5_000_000_000
     WAIT_NS = 2_000_000_000
@@ -322,6 +323,8 @@ class ExecutionReplay:
             if len(self.pending) >= self.MAX_PENDING or len(self.books) + len(missing) > self.MAX_KEYS:
                 self.metrics["capacity_skips"] += 1
                 return
+            job["tracked_before_decision"] = all(
+                self.tracked_since.get(key, now+1) <= start for key in needed)
             for key in missing:
                 self._track(key)
             self.pending.append(job)
@@ -399,10 +402,17 @@ class ExecutionReplay:
         for when in candidates:
             fill = self.execute(live, when, action, quantity, limit)
             if fill["status"] in ("filled", "partial", "unfilled", "not_attempted"):
-                return dict(fill, wait_ms=round((when-at)/1e6, 3), executed_ns=when)
+                return dict(fill, wait_ms=round((when-at)/1e6, 3), executed_ns=when,
+                            audit_reason=("fresh_quote_after_wait" if when>at else "fresh_quote_at_arrival"))
+        reason = ("no_streamed_quote_captured" if not live else
+                  "streamed_quote_too_old" if fill["status"]=="stale_quote" else
+                  "streamed_book_missing_size" if fill["status"]=="missing_size" else
+                  "streamed_book_invalid" if fill["status"]=="invalid_book" else
+                  "streamed_clock_invalid" if fill["status"]=="feed_clock_skew" else
+                  "no_usable_streamed_quote")
         return dict(fill, wait_ms=round(max(0, deadline-at)/1e6, 3),
                     last_quote_status=fill["status"], status="no_fresh_quote_before_deadline",
-                    executed_ns=deadline)
+                    audit_reason=reason, executed_ns=deadline)
 
     def replay(self, job, captured, overflow, delay_ms, units, accounts, mode="visible_ioc"):
         action = [leg["side"] * (1 if job["stage"] == "entry" else -1) for leg in job["legs"]]
@@ -451,6 +461,14 @@ class ExecutionReplay:
         if overflow:
             status = "insufficient_capture"
             extra = None
+        elif (not job.get("tracked_before_decision", True)
+              and any(f["requested"] and f.get("executed_ns", job["registered"]) < job["registered"]
+                      for f in fills)):
+            status = "insufficient_capture"
+            extra = None
+            for f in fills:
+                if f["requested"]:
+                    f["capture_warning"] = "tracking_started_after_decision; earlier stream changes unknown"
         elif any(fill["requested"] and fill["status"] in
                  ("no_quote", "unknown_quote_age", "stale_quote", "invalid_book", "missing_size",
                   "no_fresh_quote_before_deadline")
@@ -2754,6 +2772,9 @@ def register_routes(app):
         except OSError:
             metrics["csv_bytes"] = 0
         metrics["available"] = EXECUTION_AUDIT is not None
+        metrics.update(audit_version=ExecutionReplay.AUDIT_VERSION,
+                       freshness_limit_ms=ExecutionReplay.MAX_AGE_NS//1_000_000,
+                       fresh_quote_wait_ms=ExecutionReplay.WAIT_NS//1_000_000)
         return jsonify(metrics)
     @app.route("/api/swing/high-capital", endpoint="swing_high_capital")
     def _high_capital():
