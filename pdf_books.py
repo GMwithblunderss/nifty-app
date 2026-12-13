@@ -7,8 +7,8 @@ from html import escape
 NAMES={'1':'Volume short','2':'Opening gaps','3':'Momentum','4':'Pullback','5':'Nifty 100 ITM','5B':'Nifty 200 ITM'}
 def initial():
     return dict(cash=dict.fromkeys(NAMES,100000.),positions={},events=[],done={},sleeves=[[] for _ in range(4)],sessions=0)
-def log(s,d,k,reason,**fields):
-    s['events'].append(dict(day=d,book=k,event=reason,**fields))
+def log(s,d,k,event,**fields):
+    s['events'].append(dict(day=d,book=k,event=event,**fields))
 def signal(k,night,bars,previous,daily):
     spot=bars[-1][4];op=bars[0][1]
     change=spot-op if night else previous[-1]-previous[-2]
@@ -32,12 +32,107 @@ def cost(px,n):return 25+.0015*px*n+.35*n
 def minute(rows,d,start,count):
     m={r[0][11:16]:r for r in rows if r[0][:10]==d}
     return [m[f'{i//60:02}:{i%60:02}'] for i in range(start,start+count)]
+def trade_id(k,p):
+    return 'N'+k+'-'+p['day']+('-PM' if p['night'] else '-AM')
+
+def account(s,k,d,mark):
+    events=[e for e in s['events'] if e['book']==k]
+    trades=[];opened=[];history={};total=100000.;fees=0.;entry=None
+    for e in events:
+        day=e['day'];fees+=e.get('cost',0)
+        if e['event']=='buy':entry=e
+        if e['event']=='sell' and entry:
+            p=entry['contract'];total+=e['pnl']
+            trades.append(dict(acct='pdf'+k,intent=trade_id(k,p),rule='Overnight' if p['night'] else 'Morning',
+                label=f"{p['expiry']} · {p['strike']} {p['side']}",lots=1,entry_time=entry['at'],exit_time=e['at'],
+                entry_pts=entry['price'],exit_pts=e['price'],entry_spot=entry.get('spot'),exit_spot=e.get('spot'),
+                fees=round(entry['cost']+e['cost'],2),net=round(e['pnl'],2),reason=e.get('reason','Scheduled exit')))
+            entry=None
+        history[day]=[day,round(total),round(total)]
+    for day,val in s.get('closing',{}).get(k,{}).items():
+        if day in history:history[day][2]=round(val)
+    p=s['positions'].get(k);cash=s['cash'][k];mtm=total
+    if p and entry:
+        px=mark.get('bid')
+        mtm=cash+px*p['n'] if px is not None else cash+p['debit']
+        opened.append(dict(id=trade_id(k,p),kind='pdf',rule='Overnight' if p['night'] else 'Morning',
+            rule_name='Next session 09:22' if p['night'] else 'Exit 12:15',
+            label=f"{p['expiry']} · {p['strike']} {p['side']}",lots=1,qty=p['n'],blocked=round(p['debit']),
+            entry=entry['price'],now=px,t_in=entry['at'],unreal=round(mtm-total) if px is not None else None,
+            status='CLOSING' if p.get('close') or events[-1]['event']=='exit pending' else 'OPEN',
+            asof=mark.get('at','No bid yet. Equity shown at cost.')))
+    history[d]=[d,round(total),round(mtm)]
+    hist=sorted(history.values());peak=100000.;dd=0.;months={};prev=100000.
+    for day,book,value in hist:
+        peak=max(peak,value);dd=min(dd,100*(value/peak-1))
+        m=months.setdefault(day[:7],dict(month=day[:7],start=prev,trades=0,wins=0,pnl=0))
+        m.update(end=value,ret=round(100*(value/m['start']-1),2) if m['start'] else None)
+        prev=value
+    for t in trades:
+        m=months[t['exit_time'][:7]];m['trades']+=1;m['wins']+=int(t['net']>0);m['pnl']+=t['net']
+    td=[t for t in trades if t['exit_time'][:10]==d]
+    wins=[t['net'] for t in trades if t['net']>0];loss=-sum(t['net'] for t in trades if t['net']<0)
+    revised=k=='5B'
+    note=('200 points ITM. Overnight direction must agree with the 200-session average.' if revised else '100 points ITM. No overnight trend filter.')
+    note+=' One lot. Morning 10:17–12:15. Overnight 15:02–09:22 next session. Both require ten lots of prior-minute volume. No overlap.'
+    last=events[-1] if events else {}
+    return dict(id='pdf'+k,name='NIFTY '+k,pdf=True,start=100000,book=round(total),mtm=round(mtm),
+        unreal=round(mtm-total),cash=round(cash),interest=0,realized=round(total-100000),fees=round(fees),
+        n=len(trades),wins=len(wins),win_rate=round(100*len(wins)/len(trades)) if trades else None,
+        pf=round(sum(wins)/loss,2) if loss else None,ret=round(mtm/1000-100,2),maxdd=round(dd,1),
+        month_ret=months[d[:7]]['ret'],today=round(sum(t['net'] for t in td)),today_n=len(td),
+        hist=hist[-800:],months=list(months.values())[-36:],open=opened,trades=trades[-150:][::-1],
+        latest=' '.join([last.get('at','')[:19],last.get('event','Waiting for first signal'),last.get('error','')]),
+        backtest=dict(month=None,cagr=106.87 if revised else 102.77,dd=15.8 if revised else 15.95,period='Sep 2024 – Oct 2026',note=note))
+
+
+
 class Lab:
     def __init__(self,sw,mode):
         self.w=sw;self.mode=mode
         self.path=Path(sw.DIR)/'pdf_books.json'
         self.s=json.loads(self.path.read_text()) if self.path.exists() else initial()
         self.view=json.dumps(self.s);self.status='Starting';self.retry={}
+        import queue
+        self.requests=queue.SimpleQueue();self.marks={};self.next_mark={};self.last_view=None;self.accounts=[]
+        self.refresh(sw._now(),False)
+    def refresh(self,nw,market):
+        d=str(nw.date());now=time.time()
+        for k,p in self.s['positions'].items():
+            tid=trade_id(k,p)
+            if market and d<=p['expiry']:
+                q=self.w._quote(p['key'])
+                if not self.w._live_book_failure(q,False) and q.get('bidq',0) and q['bidq']>=p['n']:
+                    self.marks[tid]=dict(stamp=q['book_t'],at='Stream bid '+datetime.fromtimestamp(q['book_t'],nw.tzinfo).strftime('%d %b %H:%M:%S'),bid=q['bid'])
+                elif now>=self.next_mark.get(tid,0):
+                    self.next_mark[tid]=now+60
+                    try:
+                        px,_=self.price(p['key'],False,p['n'])
+                        self.marks[tid]=dict(stamp=now,at='REST bid '+nw.strftime('%d %b %H:%M:%S'),bid=px)
+                    except Exception:pass
+                if nw.hour==15 and nw.minute==29 and now-self.marks.get(tid,{}).get('stamp',0)<65 and d not in self.s.get('closing',{}).get(k,{}):
+                    self.s.setdefault('closing',{}).setdefault(k,{})[d]=self.s['cash'][k]+self.marks[tid]['bid']*p['n']
+                    self.save()
+        active={}
+        for k,p in self.s['positions'].items():
+            tid=trade_id(k,p)
+            mark=self.marks.get(tid,{})
+            if not mark and p['day'] in self.s.get('closing',{}).get(k,{}):
+                mark=dict(at='Closing mark '+p['day'],bid=round((self.s['closing'][k][p['day']]-self.s['cash'][k])/p['n'],2))
+            if mark and 'stamp' in mark and now-mark['stamp']>65:mark=dict(mark,at='Last known '+mark['at'])
+            active[k]=mark
+        sig=(d,self.view,active)
+        if sig!=self.last_view:
+            self.accounts=[account(self.s,k,d,active.get(k,{})) for k in ('5','5B')]
+            self.last_view=sig
+    def request_close(self,tid):
+        nw=self.w._now()
+        if nw.weekday()>4 or not 555<=nw.hour*60+nw.minute<930:return False,'Market closed'
+        for k,p in json.loads(self.view)['positions'].items():
+            if trade_id(k,p)==tid:
+                self.requests.put(tid)
+                return True,''
+        return False,'No matching open position'
     def save(self):
         body=json.dumps(self.s,allow_nan=False)
         tmp=self.path.with_suffix('.tmp')
@@ -76,13 +171,20 @@ class Lab:
         fee=cost(px,n);debit=px*n+fee
         if debit>self.s['cash'][k]:return 'cash limit'
         p=dict(day=d,night=night,key=key,n=n,expiry=str(exp),strike=strike,side=typ,debit=debit)
+        spot=self.w._spot()
         self.s['cash'][k]-=debit;self.s['positions'][k]=p
-        log(self.s,d,k,'buy',contract=p,at=str(actual),volume=vol,price=px,cost=fee,**audit)
+        log(self.s,d,k,'buy',contract=dict(p),spot=spot,at=str(actual),volume=vol,price=px,cost=fee,**audit)
     def cycle(self,nw):
         d=str(nw.date());m=nw.hour*60+nw.minute;s=self.s
+        while not self.requests.empty():
+            tid=self.requests.get()
+            for k,p in s['positions'].items():
+                if trade_id(k,p)==tid:
+                    p['close']=True
+                    self.save()
         for k in ['5','5B']:
             p=s['positions'].get(k)
-            if p and ((d>p['day'] and m>=562) or (not p['night'] and m>=735)):
+            if p and (p.get('close') or (d>p['day'] and m>=562) or (not p['night'] and m>=735)):
                 if d>p['expiry']:
                     if self.status!='Expired position requires review':self.status='Expired position requires review'
                     continue
@@ -90,8 +192,9 @@ class Lab:
                 try:
                     px,audit=self.price(p['key'],False,p['n'])
                     fee=cost(px,p['n']);credit=px*p['n']-fee
+                    spot=self.w._spot()
                     s['cash'][k]+=credit;del s['positions'][k]
-                    log(s,d,k,'sell',price=px,cost=fee,pnl=credit-p['debit'],at=str(self.w._now()),**audit)
+                    log(s,d,k,'sell',reason='Manual close' if p.get('close') else 'Scheduled exit',spot=spot,price=px,cost=fee,pnl=credit-p['debit'],at=str(self.w._now()),**audit)
                 except Exception as e:
                     self.retry[k]=time.time()+15
                     log(s,d,k,'exit pending',error=error(e),at=str(nw))
@@ -111,9 +214,11 @@ class Lab:
                 nw=self.w._now();m=nw.hour*60+nw.minute
                 if nw.weekday()<5 and 555<=m<930 and str(nw.date()) not in {str(x) for x in self.w.DATA.get('hol',())}:
                     self.cycle(nw)
+                    self.refresh(nw,True)
                 elif self.mode=='all' and nw.weekday()<5 and 1080<=m<1320 and self.s.get('stock_day')!=str(nw.date()) and time.time()>self.retry.get('stocks',0):
                     self.retry['stocks']=time.time()+1800
                     stocks(self,nw.date())
+                if not 555<=m<930:self.refresh(nw,False)
                 if self.status=='Starting':self.status='Running'
             except Exception as e:self.status=error(e)
             time.sleep(2 if 555<=m<930 else 15)
@@ -242,7 +347,8 @@ def install(app,sw):
             html+=f'<tr><td>{k} &nbsp; {name}</td><td>{nav:,.2f}</td><td>{escape(state)}</td></tr>'
         return html+'</table><p><small>1–4 simulate completed sessions from candles. 5 / 5B use fresh REST quotes. Open options shown at debit, without unrealized P&amp;L. Swing pause blocks new option entries only.</small></p><h2>Recent events</h2><pre>'+escape('\n\n'.join(json.dumps(x) for x in reversed(s['events'][-40:])))+'</pre>'
     threading.Thread(target=lab.run,name='pdf-paper',daemon=True).start()
-    sw.SW_PAGE=sw.SW_PAGE.replace('<div id="swHead">','<a href="/pdf-books" target="_blank" rel="noopener" style="color:#63dbc3">PDF paper books &#8599;</a><div id="swHead">',1)
+    sw.PDF_LAB=lab
+    if mode=='all':sw.SW_PAGE=sw.SW_PAGE.replace('<div id="swHead">','<a href="/pdf-books" target="_blank" rel="noopener" style="color:#63dbc3">Stock simulations &amp; audit &#8599;</a><div id="swHead">',1)
 
 KEYS={
  "360ONE": "NSE_EQ|INE466L01038",

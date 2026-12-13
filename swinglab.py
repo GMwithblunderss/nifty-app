@@ -2669,6 +2669,8 @@ def _strict_view(core):
                 days=elapsed)
 
 
+PDF_LAB = None
+
 def snapshot(include_comparison=False, include_execution=False):
     if not READY: return dict(ready=False)
     with LOCK:
@@ -2676,6 +2678,7 @@ def snapshot(include_comparison=False, include_execution=False):
         views = [_acct_view(a, tr) for a, _, _ in ACCTS]
         try: views.append(_mix_view({v["id"]: v for v in views}))
         except Exception as e: _err("split view", e)
+        if PDF_LAB is not None: views.extend(PDF_LAB.accounts)
         try: fq = _fill_quality()
         except Exception as e: fq = None; _err("fill quality", e)
         extra = {"strict_comparison": _strict_view(next(v for v in views if v["id"] == "core"))} if include_comparison else {}
@@ -2689,6 +2692,8 @@ def snapshot(include_comparison=False, include_execution=False):
 def _command(j):
     cmd = j.get("cmd")
     with LOCK:
+        if cmd == "close" and PDF_LAB is not None and str(j.get("id")).startswith(("N5-", "N5B-")):
+            return PDF_LAB.request_close(j["id"])
         if cmd == "start_execution_account":
             if EXECUTION_PORTFOLIO is None: return False, "Execution simulator is starting"
             try: delay = int(j.get("delay_ms", 250))

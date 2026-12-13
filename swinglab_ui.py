@@ -37,7 +37,7 @@ JS = r"""
 /* ---------- Swing lab ---------- */
 let swSub=(()=>{try{return localStorage.getItem('swSub')||'overview';}catch(e){return 'overview';}})(), swLast=null;
 let swMode='original', swCapital=10, swCapitalBook='core', swRequest=0;
-const SWC={acd:'#ffb74d',c:'#4f8ff7',cplus:'#26a69a',c_acd:'#ab47bc',cplus_acd:'#ef5350',target8:'#26c6da',core:'#9ccc65',trust:'#d4e157',freq:'#ff8a65',p2ac:'#f06292',p12ac:'#7986cb',combo:'#ffa726',mix:'#ffd54f'};
+const SWC={pdf5:'#7dd3fc',pdf5B:'#fb84ca',acd:'#ffb74d',c:'#4f8ff7',cplus:'#26a69a',c_acd:'#ab47bc',cplus_acd:'#ef5350',target8:'#26c6da',core:'#9ccc65',trust:'#d4e157',freq:'#ff8a65',p2ac:'#f06292',p12ac:'#7986cb',combo:'#ffa726',mix:'#ffd54f'};
 const swInr=v=>{if(v==null||isNaN(v))return '–';const a=Math.abs(v),s=v<0?'−':'';return a>=1e7?s+'₹'+(a/1e7).toFixed(2)+' Cr':a>=1e5?s+'₹'+(a/1e5).toFixed(2)+' L':s+'₹'+Math.round(a).toLocaleString('en-IN');};
 const swSgn=v=>v==null||isNaN(v)?'–':(v>0?'+':'')+swInr(v).replace('−','−');
 const swPct=(v,d=1)=>v==null||isNaN(v)?'–':(v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(d)+'%';
@@ -225,7 +225,7 @@ function swAcdBox(d){
  return h+'</div>';}
 
 function swOverview(d){
- let h='<div class="swbox"><h4>All accounts</h4>'+swChart(d.accts.map(a=>({name:a.name,color:SWC[a.id],pts:a.hist.map(x=>[x[0],x[2]]),base:a.start})),260)+'</div>';
+ let h='<div class="swbox"><h4>All accounts</h4>'+swChart(d.accts.map(a=>({name:a.name,color:SWC[a.id],pts:a.hist.map(x=>[x[0],x[2]]),base:a.start})),d.accts.some(a=>a.pdf)?Math.max(260,26*d.accts.length+54):260)+'</div>';
  h+='<div class="swbox" style="margin-top:12px"><div class="tw"><table><tr><th>Account</th><th>Value now</th><th>Return</th><th>This month</th><th>Today</th><th>Open</th><th>Trades</th><th>Won</th><th>Worst fall</th><th>Backtest a month</th><th>Backtest worst fall</th></tr>'
   +d.accts.map(a=>'<tr style="cursor:pointer" onclick="swGo(\''+a.id+'\')"><td><span class="mbar" style="width:10px;background:'+SWC[a.id]+'"></span> <b>'+swEsc(a.name)+'</b></td><td>'+swInr(a.mtm)+'</td><td class="'+swC(a.ret)+'">'+swPct(a.ret)+'</td><td class="'+swC(a.month_ret)+'">'+swPct(a.month_ret)+'</td><td class="'+swC(a.today)+'">'+swSgn(a.today)+'</td><td>'+a.open.length+'</td><td>'+a.n+'</td><td>'+(a.win_rate==null?'–':a.win_rate+'%')+'</td><td class="dn">'+swPct(a.maxdd)+'</td><td>'+(a.backtest.month==null?'–':'+'+a.backtest.month+'%')+'</td><td>'+(a.backtest.dd==null?'–':a.backtest.dd+'%')+'</td></tr>').join('')+'</table></div>'
   +'<div class="swnote" style="margin-top:6px">Backtest figures are from the research and are not a promise. Click a row to open that account.</div></div>';
@@ -262,7 +262,7 @@ function swRules(d){const c=d.cfg;
  +'<p>Fills: buys at the ask, sells at the bid, broker charges deducted. Idle cash earns '+Math.round(c.liquid_rate*100)+'% a year like a liquid fund (shown separately).</p></div></details>';}
 
 function swAcct(d,a){
- const k=a.id,bt=a.backtest,swing=k!=='acd'&&k!=='freq',acd=k==='acd'||k==='freq'||k.endsWith('_acd')||k==='target8'||k==='mix'||k==='p2ac'||k==='p12ac'||k==='combo';
+ const k=a.id,bt=a.backtest,swing=!a.pdf&&k!=='acd'&&k!=='freq',acd=k==='acd'||k==='freq'||k.endsWith('_acd')||k==='target8'||k==='mix'||k==='p2ac'||k==='p12ac'||k==='combo';
  let h='<div class="cards">'
   +card('<span class="mbar" style="width:9px;background:'+SWC[k]+'"></span> Account value',swInr(a.mtm),'started with '+swInr(a.start)+(a.unreal?' · open trades '+swSgn(a.unreal):''))
   +card('Return','<span class="'+swC(a.ret)+'">'+swPct(a.ret,2)+'</span>','this month '+swPct(a.month_ret))
@@ -271,8 +271,9 @@ function swAcct(d,a){
   +card('Closed trades',a.n,(a.win_rate==null?'–':a.win_rate+'% won')+' · profit factor '+(a.pf==null?'–':a.pf))
   +card('Realised P&L','<span class="'+swC(a.realized)+'">'+swSgn(a.realized)+'</span>','after '+swInr(a.fees)+' charges')
   +card('Worst fall','<span class="dn">'+swPct(a.maxdd)+'</span>','from the highest value so far')
-  +card('Backtest',bt.month==null?'not tested yet':'+'+bt.month+'% a month',swEsc(bt.period)+(bt.dd==null?'':' · worst fall '+bt.dd+'%'))+'</div>';
+  +card('Backtest',bt.cagr!=null?bt.cagr+'% CAGR':bt.month==null?'not tested yet':'+'+bt.month+'% a month',swEsc(bt.period)+(bt.dd==null?'':' · worst fall '+bt.dd+'%'))+'</div>';
  if(a.virtual)h+=swMixBox(a);
+ if(a.pdf)h+='<div class="swbox"><b>Latest event</b> · '+swEsc(a.latest)+' · <a href="/pdf-books?download=1" download>Download audit</a></div>';
  h+='<div class="swbox" style="margin-top:12px"><h4>Account value</h4>'+swChart([{name:a.name,color:SWC[k],pts:a.hist.map(x=>[x[0],x[2]]),base:a.start}],230)+'<div class="swnote">'+swEsc(bt.note)+'</div></div>';
  h+='<div class="swbox" style="margin-top:12px"><h4>Open trades ('+a.open.length+')</h4>'+(a.open.length?a.open.map(p=>swPos(p)).join(''):'<div class="swnote">None. '+(swing?'Swing trades open at 09:16 on signal days. ':'')+(acd?'A/C/D trades open between 09:35 and the afternoon when a rule fires.':'')+'</div>')+'</div>';
  h+='<div class="swgrid">'+(swing?swPlanBox(d):'')+(acd?swAcdBox(d):'')+'</div>';
@@ -280,8 +281,8 @@ function swAcct(d,a){
  h+='<div class="swbox"><h4>Month by month</h4>'+(a.months.length?'<div class="tw"><table><tr><th>Month</th><th>Trades</th><th>Won</th><th>Closed P&L</th><th>Value at month end</th><th>Return</th><th></th></tr>'
   +a.months.slice().reverse().map(m=>'<tr><td>'+m.month+'</td><td>'+m.trades+'</td><td>'+m.wins+'</td><td class="'+swC(m.pnl)+'">'+swSgn(m.pnl)+'</td><td>'+swInr(m.end)+'</td><td class="'+swC(m.ret)+'"><b>'+swPct(m.ret)+'</b></td><td style="text-align:left;width:120px"><span class="mbar" style="width:'+Math.round(Math.abs(m.ret||0)/mx*110)+'px;background:'+((m.ret||0)>=0?'#26a69a':'#ef5350')+'"></span></td></tr>').join('')+'</table></div>':'<div class="swnote">The first month appears after the first trading day.</div>')+'</div>';
  h+='<div class="swbox" style="margin-top:12px"><h4>Trades (latest first)</h4>'+(a.trades.length?'<div class="tw"><table><tr><th>Closed</th><th>Signal</th><th>What</th><th>Lots</th><th>Paid</th><th>Got</th><th>Nifty in → out</th><th>Why it closed</th><th>Charges</th><th>Net P&L</th></tr>'
-  +a.trades.map(t=>'<tr><td>'+swEsc(t.exit_time.slice(5,16))+'<div class="swnote">'+swEsc(t.intent)+'</div></td><td><b>'+swEsc(t.rule)+'</b></td><td style="text-align:left">'+swEsc(t.label)+'</td><td>'+t.lots+'</td><td>'+(+t.entry_pts).toFixed(2)+'</td><td>'+(+t.exit_pts).toFixed(2)+'</td><td>'+Math.round(+t.entry_spot)+' → '+Math.round(+t.exit_spot)+'</td><td style="text-align:left">'+swEsc(t.reason)+'</td><td>'+swInr(+t.fees)+'</td><td class="'+swC(+t.net)+'"><b>'+swSgn(+t.net)+'</b></td></tr>').join('')+'</table></div>':'<div class="swnote">No closed trades yet.</div>')+'</div>';
- h+='<div style="margin-top:12px">'+swRules(d)+'</div>';
+  +a.trades.map(t=>'<tr><td>'+swEsc(t.exit_time.slice(5,16))+'<div class="swnote">'+swEsc(t.intent)+'</div></td><td><b>'+swEsc(t.rule)+'</b></td><td style="text-align:left">'+swEsc(t.label)+'</td><td>'+t.lots+'</td><td>'+(+t.entry_pts).toFixed(2)+'</td><td>'+(+t.exit_pts).toFixed(2)+'</td><td>'+(t.entry_spot==null?'–':Math.round(+t.entry_spot))+' → '+(t.exit_spot==null?'–':Math.round(+t.exit_spot))+'</td><td style="text-align:left">'+swEsc(t.reason)+'</td><td>'+swInr(+t.fees)+'</td><td class="'+swC(+t.net)+'"><b>'+swSgn(+t.net)+'</b></td></tr>').join('')+'</table></div>':'<div class="swnote">No closed trades yet.</div>')+'</div>';
+ if(!a.pdf)h+='<div style="margin-top:12px">'+swRules(d)+'</div>';
  return h;}
 
 function swMixBox(a){
@@ -303,6 +304,7 @@ function swPos(p){
    +'<div class="swnote">Nifty '+Math.round(p.spot).toLocaleString('en-IN')+' · entry '+Math.round(p.spot_in).toLocaleString('en-IN')+' · stop '+Math.round(p.stop).toLocaleString('en-IN')+' · planned exit at the open on <b>'+swEsc(p.exit_due)+'</b></div>';}
  if(p.kind==='credit')h+='<div class="swnote">Credit spread: collected '+(-p.entry).toFixed(2)+' pts a unit; held to the <b>'+swEsc(p.exit_due)+'</b> expiry, no stop. Money set aside = the most it can lose.</div>';
  if(p.kind==='overnight')h+='<div class="swnote">Overnight call: bought at 15:20 because Nifty was above its open; sells at the next trading day\'s 09:16 open. No stop.</div>';
+ if(p.kind==='pdf')h+='<div class="swnote">'+swEsc(p.asof)+' · Exit requires a fresh bid.</div>';
  if(p.kind==='acd')h+='<div class="swnote">'+(p.exit_rule==='HOLD60'?'Exits at '+swEsc(p.hold_until)+' (60 minutes)':'Trailing stop at '+(p.stop_lvl==null?'–':(p.stop_lvl>0?'+':'')+p.stop_lvl)+' pts from entry · best so far '+(p.best==null?'–':'+'+p.best)+' pts · otherwise exits at 15:20')+'</div>';
  h+='<button class="red" style="margin-top:8px;padding:4px 10px" onclick="if(confirm(\'Close this trade now in every account that holds it?\'))swCmd({cmd:\'close\',id:\''+p.id+'\'})">Close now</button></div>';
  return h;}
