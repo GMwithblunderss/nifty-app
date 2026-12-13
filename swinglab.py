@@ -2810,6 +2810,13 @@ def register_routes(app):
         return Response(b"", mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={f}"})
 
 
+    if os.getenv("PDF_BOOKS", "").lower() in ("nifty", "all"):
+        try:
+            import sys, pdf_books
+            pdf_books.install(app, sys.modules[__name__])
+        except Exception as exc:
+            print("[pdf-books] disabled:", type(exc).__name__, flush=True)
+
 # ----------------------------------------------------------------------------- the page
 from swinglab_ui import CSS as SW_CSS, PAGE as SW_PAGE, JS as SW_JS     # noqa: E402  (kept in its own file to keep this one readable)
 
